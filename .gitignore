@@ -1,0 +1,17 @@
+.env
+.env.*
+*.3ds
+*.cci
+*.cia
+*.nds
+*.sav
+*.srm
+*.state
+credentials.json
+client_secret*.json
+token.json
+*.pem
+*.key
+build/
+.vs/
+__pycache__/
