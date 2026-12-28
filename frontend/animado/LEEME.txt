@@ -1,0 +1,1 @@
+Extraer todo el ZIP. Abrir Pokemon_RED.html en Chrome o Edge. Mantener la carpeta fondos junto al HTML. Maqueta visual sin emulación real.
