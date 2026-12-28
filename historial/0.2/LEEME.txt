@@ -1,0 +1,44 @@
+PokeLink 0.2 | Inicio y salas
+Actualización para PokeLink Azahar 0.1.1 con o sin el parche táctil 1,80.
+
+1. Guardá la partida y cerrá todas las ventanas de Azahar.
+2. Extraé todo el ZIP en la carpeta original, por ejemplo C:\PL2.
+   Actualizar_PokeLink.cmd y PL02 deben quedar junto a Compilar_Windows.cmd, motor y build.
+3. Abrí Actualizar_PokeLink.cmd. No borres ni muevas build. El parche verifica
+   las versiones de los archivos, respalda los originales en respaldo-antes-02
+   y usa la caché de compilación de la instalación. Si se corta, podés repetirlo.
+4. Cuando termine, abrí build\bundle\azahar.exe. El inicio muestra PokeLink 0.2 en el título.
+   Si hay un fallo de compilación, el detalle está en actualizacion-02.log.
+
+Biblioteca
++ Carpeta busca juegos en la carpeta elegida con el lector de Azahar.
+Abrir ROM inicia el archivo directamente. Continuar abre la última ROM local
+disponible en recientes y usa su guardado habitual. No carga un estado rápido.
+Lista clásica permite acceder a las opciones avanzadas y volver al inicio.
+En el juego, PokeLink > Pantalla grande y tactil abajo a la derecha aplica 1,80.
+Se conservan los controles LT y RT y las rutas de perfiles de la versión anterior.
+
+Sala
+Cada jugador necesita un nombre distinto de consola de 4 a 20 caracteres,
+por ejemplo Tomas e Invitado. Se cambia en Configuración > System.
+Elegí tu juego y pulsá Crear sala. Se abre como No publicada. Poné contraseña
+para limitar el acceso. La sala puede existir sin juego preferido. Si no
+aparece tu ROM en el desplegable, agregá su carpeta a la biblioteca.
+Desde el inicio del anfitrión usá Copiar invitación y elegí una IP a la que
+pueda llegar el invitado. El código contiene la IPv4 y el puerto UDP, sin
+contraseña. Compartilo solo con tu compañero. Para entrar, usá Unirse a una
+sala, pegá el código y confirmá. También podés dejar el código vacío y
+escribir la IP y el puerto a mano. Cada uno inicia su propia ROM.
+El código no atraviesa NAT ni CGNAT. Usá una LAN o VPN con conexión directa.
+Una sala conectada no garantiza compatibilidad de combates ni intercambios
+entre randomizaciones diferentes. La sala y el chat usan el sistema de Azahar.
+
+Pruebas
+Se compiló el código en Linux y se comprobó el inicio y una sala entre dos
+instancias locales. Falta validar el instalador en Windows, las ROMs reales
+y la red entre dos PC. El HUD del equipo y los encuentros sigue pendiente.
+
+Para volver a la versión anterior, cerrá Azahar, copiá el contenido de
+respaldo-antes-02 a motor\src\citra_qt respetando las subcarpetas y ejecutá
+Compilar_Windows.cmd. El encabezado pokelink_home.h quedará sin uso.
+El parche no escribe en los perfiles de guardado.
