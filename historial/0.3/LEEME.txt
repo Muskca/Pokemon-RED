@@ -1,0 +1,23 @@
+PokeLink 0.3 alfa | Cuenta y Drive | Actualización incremental de 0.2.1
+
+Instalación
+1. Guardá dentro del juego y cerrá todas las ventanas de Azahar. Conservá aparte una copia de %LOCALAPPDATA%\PokeLink\Profiles antes de probar.
+2. Extraé el ZIP entero en una subcarpeta de PokeLink_0.1.1_Compilar_Windows, al lado de build y motor. Ejecutá Actualizar_Cuenta.cmd. No borres build. Verifica las cabeceras, respalda la anterior y recompila con la caché existente. Si falla, revisá actualizacion-03.log.
+3. Abrí build\bundle\azahar.exe. Las copias Jugador1 y Jugador2 por separado no se actualizan. El nombre de versión del motor se mantiene. Para volver, cerrá la app, copiá respaldo-antes-google\pokelink_home.h sobre motor\src\citra_qt\pokelink_home.h y recompilá con cmake --build build --target bundle desde Developer Command Prompt en la raíz. La cabecera nueva queda sin usar.
+
+Configuración del administrador
+1. En https://console.cloud.google.com/ creá o elegí un proyecto PokeLink y habilitá Google Drive API en https://console.cloud.google.com/apis/library/drive.googleapis.com .
+2. En Google Auth Platform completá la información de la app y el correo de contacto. Elegí audiencia externa en pruebas. Agregá tu correo como usuario de prueba y después los de tus amigos cuando quieras probar con ellos.
+3. En Acceso a datos configurá openid, correo (userinfo.email) y https://www.googleapis.com/auth/drive.appdata . En Clientes creá un ID OAuth de tipo Aplicación de escritorio. Descargá el JSON y guardalo localmente. No uses cuenta de servicio ni cliente web. No envíes contraseñas, JSON ni sesiones al chat.
+4. Abrí Cuenta y Drive > Importar JSON. El cliente se configura por carpeta de instalación y usuario de Windows. Para recuperar copias usá el mismo proyecto y cuenta. Ingresá con Google en el navegador. Recordar sesión es opcional y usa DPAPI en Windows. En pruebas Google puede pedir que vuelvas a autorizar a los 7 días. Para quitar el permiso usá https://myaccount.google.com/connections . Cerrar sesión solo borra la sesión local.
+5. El alias es local. El ID PL se deriva de la identidad de Google. Esto todavía no controla quién entra a las salas. La lista de prueba de Google limita el acceso a Google, no el uso del emulador.
+
+Prueba recomendada
+Con una partida descartable guardá en el juego y detené la emulación. Seleccioná la ROM en Inicio, abrí Cuenta y Drive, ingresá y elegí Subir copia. Esperá la confirmación y pulsá Ver copias en Drive. La carpeta privada no aparece en Mi unidad. Cambiá de ROM y comprobá que no aparezca esa copia. Volvé a la primera, avanzá, guardá y detené. Seleccioná la versión previa, restaurá y comprobá el avance desde Continuar. Cerrá otras instancias durante la prueba. El cálculo del hash de la ROM puede demorar y bloquear momentáneamente la interfaz.
+
+Alcance
+Copia manual del directorio live del perfil por contenido de ROM (.3ds, .cci, .zcci, .bcci). No sube ROM ni estados rápidos. Una ROM modificada tiene otro perfil. Cambiar de cuenta Google no cambia la partida local. El perfil de una misma ROM se comparte dentro del mismo usuario de Windows. Se respalda la partida actual antes de reemplazarla si hay datos.
+Hasta 20 MiB de datos y 4,8 MB comprimidos, nombres simples ASCII, primera página de hasta 100 versiones. Las copias se acumulan. Sin sincronización automática ni borrado remoto. Si la sesión expira, cerrá y volvé a abrir el panel. Los datos de cuenta quedan bajo %LOCALAPPDATA%\PokeLink\Google. No distribuyas esa carpeta.
+Probado en Linux con Qt y perfiles sintéticos. Pendientes Windows/MSVC, persistencia DPAPI y prueba completa con Google real.
+https://developers.google.com/identity/protocols/oauth2/native-app
+https://developers.google.com/workspace/drive/api/guides/appdata
