@@ -1,0 +1,73 @@
+POKÉMON RED | RedPlay 0.3 | Windows 10/11 x64 | Dos jugadores
+Prueba privada de transporte para la sala de Azahar 2127.1.1
+
+1. Preparación
+En la PC anfitriona extraé el contenido del ZIP junto a PokeLink.exe.
+Deben quedar RedPlay.exe y la carpeta engine al mismo nivel. El programa
+usa engine/azahar-room.exe y sus DLL de la versión 0.4.1. No reemplaza
+el programa ni toca ROMs o guardados. Cerrá Pokemon_Red_UDP.exe antes.
+
+Usá la PC que ya tiene el agente Playit vinculado. Mantenelo abierto y
+verificá que el túnel UDP anterior apunta a 127.0.0.1 puerto 24872,
+sin cabeceras Proxy Protocol. No abras puertos adicionales en el router.
+Si cambió la dirección pública, actualizá playit.txt del invitado
+(dominio y puerto separados por espacio). El módulo no cambia tu cuenta.
+
+La segunda PC solo necesita este ZIP extraído para probar la invitación.
+Para jugar necesita además su propio Azahar compatible y su juego.
+No hace falta Playit en la segunda PC.
+
+2. Enlace
+Ambos abren Iniciar.cmd. En la primera elegí 1 y en la segunda 2.
+Escriban alias distintos sin espacios ni acentos y pulsen Enter.
+Cuando aparezca PRESENTE, confirmá con tu amigo que es él.
+Anfitrión pulsa I para invitar. Invitado pulsa A para aceptar.
+Las teclas de acción se pulsan en la consola, sin Enter.
+X en el anfitrión corta el enlace actual. Q cierra el módulo y, si
+sos anfitrión, su servidor. No cierres las consolas mientras jueguen.
+ENLACE ACTIVO confirma la comunicación del módulo. RTT mide ida y vuelta.
+
+3. Azahar
+Ambos abren su juego en Azahar. Usen nombres de consola diferentes,
+de 4 a 20 caracteres simples. En Multijugador > Conexión directa
+usen en AMBAS PC la dirección 127.0.0.1 y el puerto 24873, sin clave.
+La sala ya está creada. No usen Crear sala ni Ver partida.
+Si el menú está oculto dentro de PokeLink, separá la ventana o usá
+directamente engine/azahar.exe con el mismo perfil. No ejecutes dos
+copias simultáneas del juego. Verificá la ubicación de tus guardados.
+La versión Qt incluida no implementa --multiplayer para unión automática.
+
+4. Qué comprobar
+a) El invitado ve RTT. Si no aparece PRESENTE, revisá el agente,
+destino y puerto del túnel. El servicio debe estar activo en el host.
+b) Al conectarse el invitado desde Azahar, los contadores de tráfico
+deben subir en ambos sentidos. Si no, revisá el puerto local y el log
+RED-room.log en el anfitrión. El tráfico del anfitrión va directo a la sala.
+c) Los dos nombres deben verse en Sala actual y chat. Prueben el chat.
+d) En Pokémon X/Y prueben primero con versiones compatibles sin cambios
+y con copias de seguridad. En el PSS usen comunicación local y busquen
+al otro entrenador. Verifiquen un combate antes de probar randomizaciones.
+Si se corta el enlace, esperen la nueva presencia, repitan I/A y reconecten
+en Azahar. Si cambió el invitado es preferible reiniciar la sala.
+
+Límites
+Solo una pareja y un destino preconfigurado. Para cambiar de anfitrión
+hace falta el túnel correspondiente. El alias es declarado, sin cuenta
+verificada, cifrado propio ni lista persistente. El primer interesado
+ocupa la espera. Usá esto solo con conocidos y en una red de confianza.
+El servidor de Azahar escucha en todas las interfaces en UDP 24873 sin
+clave. No publiques ese puerto ni habilites acceso entrante externo a
+azahar-room.exe. Mantené el firewall activo. El puente escucha solo en
+loopback. No se incluye agente Playit, credenciales, emulador ni juegos.
+
+Desarrollo
+RedPlay.exe host Tomas  /  RedPlay.exe guest Nico
+Consola interactiva. Los eventos son líneas de texto. Para un frontend
+conviene extraer la máquina de estados a una API antes de integrar.
+Compilación desde la raíz con Zig 0.13.0:
+zig cc -D_CRT_RAND_S -Os -target x86_64-windows-gnu src/red.c -o RedPlay.exe -lws2_32 -liphlpapi
+Linux con gcc y pyenet 1.3.17: python src/test.py
+La prueba local sustituye el túnel con 90 ms de demora en cada sentido
+y la sala por un servidor ENet de eco en 24900 para usar una sola PC.
+El texto PLAYIT en el registro es la etiqueta del programa en simulación.
+No prueba Windows, el servicio remoto, la sala real ni el PSS.

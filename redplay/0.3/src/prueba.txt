@@ -1,0 +1,20 @@
+SIMULACION LOCAL EN LINUX. SIN PLAYIT REAL. 90 ms por sentido.
+POKEMON RED 0.3 | Playit + Azahar | Q = cerrar
+SALA | Playit debe apuntar a 127.0.0.1 UDP 24872. Azahar local: 127.0.0.1:24873. Esperando invitado.
+PRESENTE | Nico | I = invitar, X = rechazar
+POKEMON RED 0.3 | Playit + Azahar | Q = cerrar
+Destino 127.0.0.1:24901. Si no responde, revisar agente, tunel y anfitrion.
+PRESENTE | Tomas | Esperando invitacion
+INVITACION de Tomas | A = aceptar, Q = salir
+Invitando a Nico...
+ENLACE ACTIVO | Azahar > Multijugador > Conexion directa > 127.0.0.1 puerto 24873 sin clave. Verifica los jugadores dentro de Azahar.
+Aceptando...
+ENLACE ACTIVO | Azahar > Multijugador > Conexion directa > 127.0.0.1 puerto 24873 sin clave. Verifica los jugadores dentro de Azahar.
+ENet OK 42648 bytes each direction
+TX | Primer datagrama local enviado.
+RX | Primer datagrama recibido del otro extremo.
+PLAYIT | RTT 184 ms | enviados 73 recibidos 76
+RX | Primer datagrama recibido del otro extremo.
+TX | Primer datagrama local enviado.
+Sala | enviados 76 recibidos 73
+ESPERANDO | Sin enlace. Se requiere una nueva invitacion.
