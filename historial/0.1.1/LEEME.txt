@@ -1,0 +1,8 @@
+PokeLink para Windows x64 | Correccion del empaquetado 0.1.1
+Extrae el ZIP completo en una carpeta nueva y corta como C:\PL2.
+Espera a que termine la extraccion. Ejecuta Compilar_Windows.cmd junto a motor.
+No mezcles esta carpeta con la version anterior. No hace falta ejecutar tar.
+Necesita Visual Studio 2022 Build Tools C++ x64, Windows SDK, CMake 3.25 o superior, Ninja e internet para descargar Qt.
+La compilacion genera compilacion.log y, si tiene exito, build\bundle\azahar.exe.
+Este paquete incluye el codigo fuente del emulador de la entrega 0.1, con las dependencias, sin binarios de Linux ni el gestor independiente. No incluye juegos. Se verifico el contenido del ZIP en Linux. Falta validar la compilacion en Windows.
+Base Azahar 2127.1.1, licencia y creditos en motor.
