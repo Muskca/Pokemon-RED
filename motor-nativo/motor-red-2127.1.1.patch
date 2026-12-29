@@ -6030,10 +6030,10 @@ index 0000000..608eb0c
 +}
 diff --git a/src/citra_qt/red_web.h b/src/citra_qt/red_web.h
 new file mode 100644
-index 0000000..c4a301f
+index 0000000..767c7f3
 --- /dev/null
 +++ b/src/citra_qt/red_web.h
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,153 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "citra_qt/red_game_panel.h"
@@ -6049,14 +6049,14 @@ index 0000000..c4a301f
 +inline QJsonObject SerializeFrame(const LinkedFrame& frame, int gen) {
 +    QJsonArray party, wild;
 +    for (const auto& m : frame.party) {
-+        QJsonArray moves, stats;
++        QJsonArray moveList, stats;
 +        for(int j : {0,1,3,4,2}) stats.append(m.stats[j]);
 +        for(int j=0;j<4;++j) if(m.moves[j])
-+            moves.append(QJsonArray{Labels::Name(labels.moves,m.moves[j]),m.pp[j]});
++            moveList.append(QJsonArray{Labels::Name(labels.moves,m.moves[j]),m.pp[j]});
 +        party.append(QJsonArray{m.egg?Txt("Huevo"):Labels::Name(labels.species,m.species),
 +            m.egg?0:m.species,m.level,m.hp,m.maxhp,Labels::Name(labels.abilities,m.ability),
-+            m.item?Labels::Name(labels.items,m.item):Txt("—"),stats,moves,
-+            QString::number(m.ec)+Txt("-")+QString::number(m.pid),m.form,m.shiny,m.gender,m.species});
++            m.item?Labels::Name(labels.items,m.item):Txt("—"),stats,moveList,
++            QStringLiteral("%1-%2").arg(m.ec).arg(m.pid),m.form,m.shiny,m.gender,m.species});
 +    }
 +    QString location=frame.catalog_ready?Txt("Detectando ubicación…"):Txt("Sin tabla de zonas");
 +    if(frame.route) {
@@ -6096,7 +6096,8 @@ index 0000000..c4a301f
 +            if(bytes.isEmpty() || bytes.size()>remaining)return;
 +            remaining-=int(bytes.size());
 +            const auto format=bytes.startsWith("GIF")?Txt("gif"):Txt("png");
-+            images.insert(key,Txt("data:image/")+format+Txt(";base64,")+QString::fromLatin1(bytes.toBase64()));
++            const QString uri = Txt("data:image/")+format+Txt(";base64,")+QString::fromLatin1(bytes.toBase64());
++            images.insert(key,uri);
 +            delivered.insert(key);
 +        };
 +        for(const auto& m:frame.party)
@@ -6110,18 +6111,18 @@ index 0000000..c4a301f
 +        if(!ready||busy||!primary||!isVisible())return;
 +        auto frame=session->Copy();
 +        auto object=SerializeFrame(frame,session->game.gen);
-+        auto data=QJsonDocument(object).toJson(QJsonDocument::Compact);
-+        auto input=data==previous?QByteArrayLiteral("null"):data;
-+        if(previous!=data){
++        auto payload=QJsonDocument(object).toJson(QJsonDocument::Compact);
++        auto input=payload==previous?QByteArrayLiteral("null"):payload;
++        if(previous!=payload){
 +            object.insert(Txt("assets"),assets(frame));
 +            input=QJsonDocument(object).toJson(QJsonDocument::Compact);
-+            previous=data;
++            previous=payload;
 +        }
 +        busy=true;
 +        QPointer<WebPanel> self(this);
 +        view->page()->runJavaScript(Txt("window.redSync && window.redSync(")+QString::fromUtf8(input)+
 +            Txt(",")+QString::number(bar->volume->value())+Txt(bar->silenced?",true)":",false)"),[self](const QVariant& v){
-+            if(!self)return;
++            if(!self || !self->primary)return;
 +            self->busy=false;
 +            if(!v.isValid()){self->previous.clear();return;}
 +            self->place(v.toMap());

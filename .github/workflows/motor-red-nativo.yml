@@ -58,6 +58,8 @@ jobs:
       - name: Compilar y empaquetar el emulador
         shell: pwsh
         run: |
+          ninja -C build-red -j 3 src/citra_qt/CMakeFiles/citra_qt.dir/citra_qt.cpp.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-red --target citra_meta --parallel 3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-red --target bundle --parallel 3
