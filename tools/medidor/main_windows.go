@@ -171,7 +171,7 @@ type capture struct {
 	cmd                     *exec.Cmd
 }
 
-func (p *capture) start(dir string, t target, c clock) {
+func (p *capture) start(dir string, t target, c clock, simple bool) {
 	p.helper = filepath.Join(dir, "bin", "PresentMon-2.6.1-x64.exe")
 	b, err := os.ReadFile(p.helper)
 	if err != nil || fmt.Sprintf("%x", sha256.Sum256(b)) != pmhash {
@@ -180,7 +180,11 @@ func (p *capture) start(dir string, t target, c clock) {
 	}
 	pid := fmt.Sprint(t.pid)
 	p.session = fmt.Sprintf("RED_%d_%d", os.Getpid(), c.base)
-	p.cmd = exec.Command(p.helper, "--process_id", pid, "--session_name", p.session, "--output_stdout", "--no_console_stats", "--v1_metrics", "--qpc_time", "--no_track_input", "--terminate_on_proc_exit", "--timed", "920", "--terminate_after_timed")
+	args := []string{"--process_id", pid, "--session_name", p.session, "--output_stdout", "--no_console_stats", "--v1_metrics", "--qpc_time", "--no_track_input", "--terminate_on_proc_exit", "--timed", "920", "--terminate_after_timed"}
+	if simple {
+		args = append(args, "--no_track_display", "--no_track_gpu")
+	}
+	p.cmd = exec.Command(p.helper, args...)
 	p.cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	stdout, err := p.cmd.StdoutPipe()
 	if err != nil {
@@ -268,11 +272,17 @@ func run() error {
 		return err
 	}
 	mode := "manual"
-	if len(os.Args) > 1 {
+	args := os.Args[1:]
+	simple := len(args) > 0 && args[0] == "--simple"
+	if simple {
+		args = args[1:]
+		fmt.Println("Captura simple de Present. Algunos controladores OpenGL requieren el modo normal.")
+	}
+	if len(args) > 0 {
 		if t.pid != 0 {
 			return fmt.Errorf("Cerra el emulador antes de iniciar una nueva prueba.")
 		}
-		mode = os.Args[1]
+		mode = args[0]
 		switch mode {
 		case "16", "32", "64", "ring32", "ring64":
 		default:
@@ -327,7 +337,12 @@ func run() error {
 		age = fmt.Sprintf("%.1f", float64(start.UnixNano()-created)/1e6)
 	}
 	var pm capture
-	pm.start(dir, t, c)
+	pm.start(dir, t, c, simple)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gpuDone := make(chan []byte, 1)
+	go func() { gpuDone <- sampleGPU(ctx, t.pid, c) }()
+	before := cacheBytes(gameDir)
 	fmt.Printf("Midiendo %s, perfil %s. Podes minimizar esta ventana.\n", t.name, mode)
 	if pm.status != "" {
 		fmt.Println(pm.status + ". Siguen activos los demas contadores.")
@@ -382,16 +397,23 @@ loop:
 	}
 	elapsed := c.ms(count(qpc))
 	fmt.Println("Preparando el informe local...")
+	cancel()
 	pm.finish()
+	var gpu []byte
+	select {
+	case gpu = <-gpuDone:
+	case <-time.After(time.Second):
+	}
 	var engineData engine
 	logState := "No se consultan registros de esta version"
 	if t.name == "pokelink-r41.exe" || t.name == "pokelink-r3.exe" || t.name == "pokelink.exe" {
 		logState = engineFile(gameDir, created, &engineData)
 	}
 	summary := fmt.Sprintf("Medidor RED 4.1 | %s | perfil solicitado %s | %d CPU logicas\nFin por %s. Duración %.2f s. Muestras de recursos %d. Marcas %d.\nETW = %s. Registro del motor = %s.\n", t.name, mode, runtime.NumCPU(), reason, elapsed/1000, rows, n, pm.status, logState)
+	summary += fmt.Sprintf("Captura simple = %t. Caché .bin de OpenGL en el perfil portable, bytes al inicio y al final = %s y %s. VRAM del proceso disponible = %t.\n", simple, before, cacheBytes(gameDir), len(gpu) > 0)
 	summary += engineData.summary() + pm.summary()
 	summary += "\nReloj de CSV en ms desde el medidor. Motor.txt usa segundos desde el inicio del log. Edad aproximada del proceso al comenzar la captura en ms = " + age + ". Las ventanas de motor pueden incluir el inicio previo del proceso o faltar al final si se detuvo manualmente.\nLos tiempos internos y los intervalos entre presentaciones miden cosas distintas. No sumar los tiempos de GPU y shaders. Cada serie corresponde a una cadena de presentación. Menús, cambio de ventana y pausas voluntarias también generan huecos. E/S incluye otras operaciones además de disco. Campos vacíos indican datos ausentes.\n"
-	files := map[string][]byte{"Resumen.txt": []byte(summary), "Recursos.csv": res.Bytes(), "Marcas.csv": marks.Bytes(), "Presentaciones.csv": pm.data.Bytes(), "Motor.txt": engineData.text.Bytes(), "Intervalos-motor.csv": engineData.intervals.Bytes()}
+	files := map[string][]byte{"GPU.csv": gpu, "Resumen.txt": []byte(summary), "Recursos.csv": res.Bytes(), "Marcas.csv": marks.Bytes(), "Presentaciones.csv": pm.data.Bytes(), "Motor.txt": engineData.text.Bytes(), "Intervalos-motor.csv": engineData.intervals.Bytes()}
 	name := fmt.Sprintf("Medicion-RED-%s-%s-%d.zip", mode, start.Format("20060102-150405"), os.Getpid())
 	path := filepath.Join(dir, name)
 	if err := writeReport(path, files); err != nil {

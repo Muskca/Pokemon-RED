@@ -37,13 +37,17 @@ jobs:
       - name: Verificar informes con y sin PresentMon
         run: |
           New-Item -ItemType Directory -Path bin,user | Out-Null
-          foreach ($mode in @('16','ring32')) {
+          foreach ($mode in @('16','ring32','ring64')) {
             if ($mode -eq 'ring32') {
               $file = 'bin/PresentMon-2.6.1-x64.exe'
               Invoke-WebRequest -Uri "https://github.com/GameTechDev/PresentMon/releases/download/v2.6.1/PresentMon-2.6.1-x64.exe" -OutFile $file
               if ((Get-FileHash $file).Hash -ne '809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a') {throw 'Hash inesperado'}
             }
-            "" | .\Medidor-RED.exe $mode
+            if ($mode -eq 'ring64') {
+              "" | .\Medidor-RED.exe --simple $mode
+            } else {
+              "" | .\Medidor-RED.exe $mode
+            }
             Get-Content synthetic.txt
             $report = Get-Item "Medicion-RED-$mode-*.zip"
             Expand-Archive $report "$mode"
@@ -56,13 +60,11 @@ jobs:
               Get-Content "$mode/Presentaciones.csv" -TotalCount 3
             }
           }
-          $env:RED_GL_BUFFERS='16'
-          $test = Start-Process -FilePath (Resolve-Path '.\PokeLink-R41.exe') -PassThru
-          $testid = $test.Id
-          & $file --process_id $testid --v1_metrics --qpc_time --no_track_input --no_track_gpu --no_track_display --output_stdout --no_console_stats --timed 6 --terminate_after_timed --session_name RED_SYNTHETIC > sample.csv
-          $test.WaitForExit()
-          Get-Content sample.csv -TotalCount 3
-          Write-Host "Synthetic CPU-only present lines = $((Get-Content sample.csv).Count)"
+          $rows = Import-Csv ring64/Presentaciones.csv
+          if ($rows.Count -lt 40) {throw 'No se recogieron suficientes eventos de Present'}
+          $worst = ($rows | ForEach-Object { [double]$_.entre_presentaciones_ms } | Measure-Object -Maximum).Maximum
+          Write-Host "Mayor intervalo de la pausa sintética = $worst ms"
+          if ($worst -lt 600) {throw 'No se detectó la pausa de la prueba'}
       - uses: actions/upload-artifact@v4
         with:
           name: Medidor-RED-x64

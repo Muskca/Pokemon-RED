@@ -150,7 +150,7 @@ func writeReport(path string, files map[string][]byte) error {
 		return e
 	}
 	z := zip.NewWriter(f)
-	for _, name := range []string{"Resumen.txt", "Marcas.csv", "Recursos.csv", "Presentaciones.csv", "Motor.txt", "Intervalos-motor.csv"} {
+	for _, name := range []string{"Resumen.txt", "Marcas.csv", "Recursos.csv", "Presentaciones.csv", "Motor.txt", "Intervalos-motor.csv", "GPU.csv"} {
 		p := files[name]
 		if len(p) == 0 {
 			continue
