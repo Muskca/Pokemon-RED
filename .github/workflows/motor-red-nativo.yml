@@ -1,7 +1,7 @@
 name: Motor RED nativo - Windows x64
 on:
   push:
-    branches: [motor-red-nativo-06]
+    branches: [pokelink-lector-html-06]
     paths: ['motor-nativo/**', '.github/workflows/motor-red-nativo.yml']
   workflow_dispatch:
 permissions:
@@ -41,7 +41,7 @@ jobs:
       - name: Probar lector nativo
         shell: cmd
         run: |
-          cl /nologo /std:c++20 /EHsc /utf-8 /O2 /I motor-src\src motor-nativo\test_native.cpp /Fe:test_native.exe
+          cl /nologo /std:c++20 /EHsc /utf-8 /O2 /I motor-src\src motor-src\red-tests\test_native.cpp /Fe:test_native.exe
           if errorlevel 1 exit /b 1
           test_native.exe
       - name: Configurar CMake
@@ -58,17 +58,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-red --target bundle --parallel 3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (!(Test-Path build-red/bundle/azahar.exe)) { throw 'No se generó azahar.exe' }
+          if (!(Test-Path build-red/bundle/PokeLink.exe)) { throw 'No se generó PokeLink.exe' }
           Copy-Item motor-nativo/README.md build-red/bundle/LEEME_RED_NATIVO.md
           Copy-Item motor-nativo/motor-red-2127.1.1.patch build-red/bundle/
           Copy-Item motor-nativo/LICENSE.txt build-red/bundle/LICENSE_RED.txt
-          Copy-Item motor-nativo/test_native.cpp build-red/bundle/
-          & dumpbin /headers build-red/bundle/azahar.exe | Select-String -Pattern 'machine \(x64\)'
+          Copy-Item motor-src/red-tests build-red/bundle/ -Recurse
+          & dumpbin /headers build-red/bundle/PokeLink.exe | Select-String -Pattern 'machine \(x64\)'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-FileHash build-red/bundle/azahar.exe -Algorithm SHA256 | Format-List | Out-File build-red/bundle/SHA256-motor.txt
+          Get-FileHash build-red/bundle/PokeLink.exe -Algorithm SHA256 | Format-List | Out-File build-red/bundle/SHA256-motor.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: Pokemon_RED_Motor_Nativo_Windows_x64
+          name: PokeLink_Windows_x64
           path: build-red/bundle/
           if-no-files-found: error
           retention-days: 14

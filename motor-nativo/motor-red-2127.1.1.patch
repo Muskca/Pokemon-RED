@@ -1,3 +1,348 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5d20265..27be7af 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -418,7 +418,7 @@ if (ENABLE_QT)
+         download_qt(6.10.3)
+     endif()
+ 
+-    find_package(Qt6 REQUIRED COMPONENTS Widgets Multimedia Concurrent)
++    find_package(Qt6 REQUIRED COMPONENTS Widgets Multimedia Concurrent WebEngineWidgets)
+ 
+     if (UNIX AND NOT APPLE)
+         find_package(Qt6 REQUIRED COMPONENTS DBus)
+diff --git a/CMakeModules/DownloadExternals.cmake b/CMakeModules/DownloadExternals.cmake
+index 3cbf451..22aa794 100644
+--- a/CMakeModules/DownloadExternals.cmake
++++ b/CMakeModules/DownloadExternals.cmake
+@@ -101,7 +101,7 @@ function(download_qt_configuration prefix_out target host type arch arch_path ba
+     else()
+         set(prefix "${base_path}/${target}/${arch_path}")
+         set(install_args ${install_args} install-qt --outputdir ${base_path} ${host} ${type} ${target} ${arch}
+-                -m qtmultimedia --archives qttranslations qttools qtsvg qtbase)
++                -m qtmultimedia qtwebengine qtwebchannel qtpositioning qtshadertools)
+     endif()
+ 
+     if (NOT EXISTS "${prefix}")
+diff --git a/red-tests/fixtures.h b/red-tests/fixtures.h
+new file mode 100644
+index 0000000..09846cf
+--- /dev/null
++++ b/red-tests/fixtures.h
+@@ -0,0 +1,28 @@
++#pragma once
++#include "common/red_native_data.h"
++#include <cassert>
++#include <iostream>
++using namespace RedNative;
++void W16(Bytes&b,size_t at,unsigned v){pk::put16(b.data()+at,v);}
++void W32(Bytes&b,size_t at,U32 v){W16(b,at,v);W16(b,at+2,v>>16);}
++void W64(Bytes&b,size_t at,U64 v){W32(b,at,v);W32(b,at+4,v>>32);}
++void TagAt(Bytes&b,size_t at,const char*s){memcpy(b.data()+at,s,strlen(s));}
++Bytes mon(U32 ec,int species,int hp){
++ Bytes d(pk::SLOT);W32(d,0,ec);W16(d,8,species);W16(d,10,17);W32(d,12,112233);d[20]=65;W32(d,24,ec^0x12345678);d[0x1c]=1;W16(d,0x40,'T');W16(d,0x42,'e');W16(d,0x5a,85);d[0x62]=12;d[0xec]=40;W16(d,0xf0,hp);W16(d,0xf2,100);for(int i=0;i<5;i++)W16(d,0xf4+i*2,65+i);W16(d,6,pk::sum(d.data()));auto p=pk::permutation((ec>>13)&31);auto old=d;for(int i=0;i<4;i++)memcpy(d.data()+8+p[i]*pk::BLOCK,old.data()+8+i*pk::BLOCK,pk::BLOCK);pk::crypt(d.data()+8,pk::STORED-8,ec);pk::crypt(d.data()+pk::STORED,pk::SLOT-pk::STORED,ec);return d;}
++Bytes ram(U32 addr){Bytes b(RamPartySize);b[0x18]=2;for(int i=0;i<6;i++){int slot=i==0?1:i==1?0:i;W32(b,i*4,addr-HeaderAhead+slot*Stride);W32(b,Lead-HeaderAhead+i*Stride+4,addr+i*Stride);W32(b,Lead-HeaderAhead+i*Stride+8,addr+i*Stride+StatsAt);}for(int i=0;i<2;i++){auto m=mon(0x12340001+(i<<13),i==0?25:6,i==0?40:70);memcpy(b.data()+Lead+i*Stride,m.data(),pk::STORED);memcpy(b.data()+Lead+i*Stride+StatsAt,m.data()+pk::STORED,pk::SLOT-pk::STORED);}return b;}
++Bytes make6(int species){Bytes b(0x30+0x178);W32(b,0x10,0x20);W16(b,0x30,species);b[0x32]=3;b[0x33]=6;return b;}
++Bytes garc(const std::vector<Bytes>&files){
++ size_t hs=0x1c,fato=12+files.size()*4,fatb=12+files.size()*16,data=hs+fato+fatb+12;Bytes b(data);TagAt(b,0,"CRAG");W32(b,4,hs);W32(b,0x10,data);TagAt(b,hs,"OTAF");W32(b,hs+4,fato);W32(b,hs+8,files.size());TagAt(b,hs+fato,"BTAF");W32(b,hs+fato+4,fatb);W32(b,hs+fato+8,files.size());size_t at=hs+fato+12;
++ for(auto&f:files){W32(b,at,1);W32(b,at+4,b.size()-data);W32(b,at+8,b.size()-data+f.size());W32(b,at+12,f.size());at+=16;b.insert(b.end(),f.begin(),f.end());}return b;
++}
++Bytes mini(const char* tag,const std::vector<Bytes>&files){Bytes b(8+files.size()*4);TagAt(b,0,tag);W16(b,2,files.size());for(size_t i=0;i<files.size();i++){W32(b,4+4*i,b.size());b.insert(b.end(),files[i].begin(),files[i].end());}W32(b,4+4*files.size(),b.size());return b;}
++Bytes make7(int species){Bytes table(4+0x2c8);for(int i=0;i<2;i++){size_t at=4+i*0x164;table[at]=8;table[at+1]=12;W16(table,at+0xc,species+i);}return mini("EA",{table});}
++// Fabricate only metadata and synthetic numeric Pokémon/route records, never a game ROM.
++Bytes fs(const std::map<std::string,Bytes>&source){
++ struct Node{U32 dir=0;std::map<std::string,Node>children;std::map<std::string,Bytes> files;};Node root;
++ for(auto&[name,data]:source){Node*n=&root;size_t at=0;while(true){size_t next=name.find('/',at);if(next==std::string::npos){n->files[name.substr(at)]=data;break;}n=&n->children[name.substr(at,next-at)];at=next+1;}}
++ Bytes dirs,files,data;
++ std::function<U32(Node&,const std::string&)> add=[&](Node&node,const std::string&name){U32 d=dirs.size();size_t len=name.size()*2;dirs.resize(d+24+((len+3)&~3ULL));W32(dirs,d+4,0xffffffff);W32(dirs,d+8,0xffffffff);W32(dirs,d+12,0xffffffff);W32(dirs,d+20,len);for(size_t i=0;i<name.size();i++)W16(dirs,d+24+2*i,name[i]);U32 prev=0xffffffff;for(auto&[k,c]:node.children){U32 off=add(c,k);if(prev==0xffffffff)W32(dirs,d+8,off);else W32(dirs,prev+4,off);prev=off;}prev=0xffffffff;for(auto&[k,v]:node.files){U32 off=files.size();files.resize(off+32+((2*k.size()+3)&~3ULL));W32(files,off+4,0xffffffff);W64(files,off+8,data.size());W64(files,off+16,v.size());W32(files,off+28,k.size()*2);for(size_t i=0;i<k.size();i++)W16(files,off+32+2*i,k[i]);if(prev==0xffffffff)W32(dirs,d+12,off);else W32(files,prev+4,off);prev=off;data.insert(data.end(),v.begin(),v.end());}return d;};add(root,"");
++ Bytes b(0x28);W32(b,0,0x28);W32(b,0xc,b.size());W32(b,0x10,dirs.size());b.insert(b.end(),dirs.begin(),dirs.end());W32(b,0x1c,b.size());W32(b,0x20,files.size());b.insert(b.end(),files.begin(),files.end());W32(b,0x24,b.size());b.insert(b.end(),data.begin(),data.end());return b;
++}
++ReadAt reader(const Bytes&b){return[&b](U64 at,std::span<Byte> out){if(at>b.size()||out.size()>b.size()-at)return false;memcpy(out.data(),b.data()+at,out.size());return true;};}
+diff --git a/red-tests/panel.cpp b/red-tests/panel.cpp
+new file mode 100644
+index 0000000..a08b8c7
+--- /dev/null
++++ b/red-tests/panel.cpp
+@@ -0,0 +1,84 @@
++#include "fixtures.h"
++#include "citra_qt/red_game_panel.h"
++#include <cassert>
++#include <QTemporaryDir>
++#include <QKeyEvent>
++#include <QThread>
++using namespace RedNative;
++struct Fixture : Tracker {
++ Game game = Identify(0x0004000000055E00ULL);
++ Catalog catalog;
++ Snapshot frame;
++
++};
++int main(int argc,char**argv){
++ QApplication app(argc,argv);
++ QTemporaryDir dir;
++ assert(dir.isValid());
++ QSettings::setPath(QSettings::NativeFormat,QSettings::UserScope,dir.path());
++ auto session=std::make_shared<Fixture>();
++ auto g=session->game;
++ auto memory=ram(g.parties[0]);
++ int zone=0;
++ Bytes zones(112);W16(zones,0x1c,8);W16(zones,56+0x1c,12);
++ auto rom=fs({{"a/0/1/2",garc({make6(25),make6(6),zones})}});
++ assert(session->catalog.Init(g,reader(rom),rom.size()));
++ auto read=[&](U32 a,std::span<Byte>b){
++  if(a==g.parties[0]-Lead && b.size()==memory.size()){
++   std::copy(memory.begin(),memory.end(),b.begin());return true;
++  }
++  if(a==g.zone && b.size()==2){pk::put16(b.data(),zone);return true;}
++  return false;
++ };
++ GamePanel<Fixture> panel(nullptr,session);
++ QWidget primary,secondary;
++ panel.resize(1360,800);
++ panel.Attach(&primary,&secondary);
++ panel.Begin();primary.show();secondary.show();app.processEvents();
++ assert(primary.width()>secondary.width());
++ panel.bar->swap->click();panel.layout()->activate();app.processEvents();qInfo()<<primary.geometry()<<secondary.geometry();assert(primary.width()<secondary.width());
++ panel.bar->swap->click();panel.layout()->activate();app.processEvents();qInfo()<<primary.geometry()<<secondary.geometry();assert(primary.width()>secondary.width());
++ assert(panel.teamTitle->text().contains(Txt("—")));
++ auto poll=[&]{
++  session->Publish(ReadLive(g,read,session->catalog.zones.size()),session->catalog);
++  panel.Refresh();app.processEvents();
++ };
++ auto links=[&](int mask){
++  int count=0;
++  for(auto* w:panel.findChildren<QWidget*>()){
++   auto v=w->property("teamSlots");
++   if(v.isValid()){++count;assert(v.toInt()==mask);}
++  }
++  assert(count==(mask<0?0:1));
++ };
++ poll();links(-1);poll();links(2);
++ assert(panel.teamTitle->text().contains(Txt("2/6")));
++ auto route=session->Copy().route;
++ assert(route && route->place==8 && route->rows->at(0).species==25);
++ W32(memory,0,g.parties[0]-HeaderAhead);
++ W32(memory,4,g.parties[0]-HeaderAhead+Stride);
++ poll();links(1);assert(session->Copy().route==route);
++ zone=1;poll();links(-1);poll();links(2);
++ assert(session->Copy().route->place==12);
++ memory[0x18]=1;poll();links(0);
++ memory[0x18]=2;poll();links(2);
++ memory[0x18]=7;poll();links(-1);assert(!session->Copy().valid);
++ memory[0x18]=2;poll();links(-1);poll();links(2);
++ zone=99;poll();links(-1);assert(session->Copy().valid);
++ pk::Mon a{};a.species=25;a.level=12;a.maxhp=40;a.hp=30;a.pid=1;
++ session->frame.valid=true;session->frame.party={a};session->Publish(session->frame,session->catalog);panel.Refresh();app.processEvents();
++ assert(panel.teamTitle->text().contains(Txt("1/6")));
++ auto* card=panel.findChild<QFrame*>(Txt("redCard"));
++ assert(card);
++ auto* pin=card->findChild<QDialog*>();assert(pin);
++ auto click=[&]{QMouseEvent e(QEvent::MouseButtonPress,QPointF(),QPointF(),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);app.sendEvent(card,&e);app.processEvents();};
++ click();assert(pin->isVisible());
++ session->frame.party[0].hp=21;session->Publish(session->frame,session->catalog);panel.Refresh();
++ assert(pin->findChild<QLabel*>()->text().contains(Txt("21/40")));
++ QKeyEvent esc(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);app.sendEvent(pin,&esc);assert(!pin->isVisible());
++ click();session->frame.party[0].pid=2;session->Publish(session->frame,session->catalog);panel.Refresh();assert(!pin->isVisible());
++ session->frame.valid=false;session->Publish(session->frame,session->catalog);panel.Refresh();click();assert(!pin->isVisible());
++ panel.End();panel.Detach(&primary,&secondary);
++ assert(!primary.parent()&&!secondary.parent());
++ std::cout<<"OK RAM -> RomFS -> Qt, reorder, party size, route transitions, recovery, HP, detach\n";
++}
+diff --git a/red-tests/test_models.cpp b/red-tests/test_models.cpp
+new file mode 100644
+index 0000000..5918732
+--- /dev/null
++++ b/red-tests/test_models.cpp
+@@ -0,0 +1,49 @@
++// Original tiny moving-square GIF is a test fixture, not game artwork.
++#include "citra_qt/red_model_library.h"
++#include <QApplication>
++#include <QEventLoop>
++#include <QMovie>
++#include <QTemporaryDir>
++#include <QTimer>
++#include <QSet>
++#include <cassert>
++#include <iostream>
++using namespace RedNative;
++static QByteArray fixture(){return QByteArray::fromBase64("R0lGODlhDAAIAIEAAAAAAPCCKAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQJCgAAACwAAAAADAAIAAAIGwABCBxIsKBBggESBjgIQOHCgw4ZRmRIseLAgAAh+QQJCgAAACwEAAIABAAEAIEAAADwgigAAAAAAAAICQADCBxIsGCAgAA7");}
++static void write(const QString& path,QByteArray bytes=fixture()){QDir().mkpath(QFileInfo(path).absolutePath());QFile f(path);assert(f.open(QIODevice::WriteOnly));assert(f.write(bytes)==bytes.size());}
++int main(int argc,char** argv){
++ QApplication app(argc,argv);QSet<QString> unique;
++ for(int id=1;id<=807;id++){auto name=BaseModel(id);assert(!name.isEmpty()&&!unique.contains(name));unique.insert(name);}
++ assert(BaseModel(29)==QStringLiteral("nidoranf")&&BaseModel(32)==QStringLiteral("nidoranm")&&BaseModel(669)==QStringLiteral("flabebe"));
++ assert(Forms(6,1,6).front()==QStringLiteral("charizard-megax"));
++ assert(Forms(25,1,6).front()==QStringLiteral("pikachu-rockstar")&&Forms(25,1,7).front()==QStringLiteral("pikachu-original"));
++ assert(Forms(666,0,6).front()==QStringLiteral("vivillon-icysnow")&&Forms(666,6,6).front()==QStringLiteral("vivillon"));
++ assert(Forms(716,0,6).front()==QStringLiteral("xerneas-neutral"));
++ assert(Forms(20,2,7).front()==QStringLiteral("raticate-alola"));
++ assert(Forms(800,2,7).front()==QStringLiteral("necrozma-dawnwings"));
++ std::cout<<"OK all 807 distinct base identifiers and representative form mappings\n";
++ QTemporaryDir d;assert(d.isValid()); auto root=d.path();auto ani=root+QStringLiteral("/sprites/ani/");
++ write(ani+QStringLiteral("charizard.gif"));write(ani+QStringLiteral("charizard-megax.gif"));
++ write(ani+QStringLiteral("pikachu-f.gif"));write(ani+QStringLiteral("pikachu.gif"));
++ write(root+QStringLiteral("/sprites/ani-shiny/pikachu-f.gif"));
++ write(ani+QStringLiteral("egg.gif"));write(root+QStringLiteral("/678-1.gif"));
++ write(ani+QStringLiteral("bulbasaur.gif"),QByteArray("not an image"));
++ ModelLibrary lib(root);
++ assert(lib.Resolve({6,1,6})[0].endsWith(QStringLiteral("charizard-megax.gif")));
++ assert(lib.Resolve({6,2,6}).isEmpty()); // no wrong base art
++ assert(lib.Resolve({25,0,6,1,true,false})[0].contains(QStringLiteral("ani-shiny")));
++ assert(lib.Resolve({25,0,6,1,false,false})[0].endsWith(QStringLiteral("pikachu-f.gif")));
++ assert(lib.Resolve({25,0,6,2,false,true})[0].endsWith(QStringLiteral("egg.gif")));
++ assert(lib.Resolve({678,1,6})[0].endsWith(QStringLiteral("678-1.gif")));
++ assert(lib.Resolve({1,0,6}).isEmpty());
++ assert(lib.Resolve({6,0,6,2,true,false}).isEmpty()); // no wrong shiny
++ ModelLibrary direct(ani);assert(!direct.Resolve({6,1,6}).isEmpty()&&!direct.Resolve({25,0,6,1,true,false}).isEmpty());
++ ModelLibrary shinyDirect(root+QStringLiteral("/sprites/ani-shiny"));assert(shinyDirect.Resolve({25,0,6,1,false,false})[0].contains(QStringLiteral("/ani/")));
++ auto old=lib.Resolve({4,0,6});assert(old.isEmpty());write(ani+QStringLiteral("charmander.gif"));
++ assert(lib.Resolve({4,0,6}).isEmpty());lib.Reset(root);assert(!lib.Resolve({4,0,6}).isEmpty());
++ std::cout<<"OK local Showdown directory discovery, gender/shiny/egg lookup, missing-form rejection, validated cache\n";
++ QMovie m(lib.Resolve({6,1,6})[0]);assert(m.isValid());m.setCacheMode(QMovie::CacheNone);
++ const auto aspect=QImageReader(m.fileName()).size().scaled(44,44,Qt::KeepAspectRatio);assert(aspect.width()==44&&aspect.height()<44);m.setScaledSize(aspect);
++ int frames=0;QObject::connect(&m,&QMovie::frameChanged,[&](int){++frames;});m.start();QEventLoop loop;QTimer::singleShot(400,&loop,&QEventLoop::quit);loop.exec();assert(frames>=2);m.setPaused(true);assert(m.state()==QMovie::Paused);auto paused=frames;QTimer::singleShot(220,&loop,&QEventLoop::quit);loop.exec();assert(frames==paused);m.setPaused(false);QTimer::singleShot(220,&loop,&QEventLoop::quit);loop.exec();assert(frames>paused);
++ std::cout<<"OK real two-frame Qt GIF animation, aspect ratio, pause/resume without frame decode\n";
++}
+diff --git a/red-tests/test_native.cpp b/red-tests/test_native.cpp
+new file mode 100644
+index 0000000..e35b278
+--- /dev/null
++++ b/red-tests/test_native.cpp
+@@ -0,0 +1,12 @@
++#include "fixtures.h"
++int main(){
++ auto g=Identify(0x0004000000055D00ULL);auto r=ram(g.parties[0]);int zone=0;
++ auto read=[&](U32 a,std::span<Byte>b){if(a==g.parties[0]-Lead&&b.size()==r.size()){std::copy(r.begin(),r.end(),b.begin());return true;}if(a==g.zone&&b.size()==2){pk::put16(b.data(),zone);return true;}return false;};
++ auto live=ReadLive(g,read,2);assert(live.valid&&live.party.size()==2&&live.party[0].species==6&&live.party[1].species==25&&live.zone==0);zone=1;assert(ReadLive(g,read,2).zone==1);zone=2;assert(ReadLive(g,read,2).zone==-1);auto corrupt=r;corrupt[0]=0;r=corrupt;assert(!ReadLive(g,read,2).valid);std::cout<<"OK guest party validation, pointer order and automatic map changes\n";
++ Bytes zones(112);W16(zones,0x1c,8);W16(zones,56+0x1c,12);auto rom6=fs({{"a/0/1/2",garc({make6(25),make6(6),zones})}});
++ Catalog c;assert(c.Init(g,reader(rom6),rom6.size()));assert(c.zones.size()==2&&c.zones[1].place==12);assert(c.ForZone(0)->at(0).species==25&&c.ForZone(1)->at(0).species==6);assert(!c.ForZone(2));std::cout<<"OK RomFS + GARC + XY encounter extraction and exact zone mapping\n";
++ Bytes z7(0x54*2),zw(4),world(0x10+8);W32(z7,0x1c,6);W32(z7,0x54+0x1c,10);W32(world,8,0x10);W16(world,0x10,0);W16(world,0x12,1);W16(world,0x14,1);W16(world,0x16,0);
++ std::vector<Bytes>wild(22);wild[9]=make7(6);wild[20]=make7(25);auto rom7=fs({{"a/0/7/7",garc({z7,zw})},{"a/0/9/1",garc({mini("WD",{world})})},{"a/0/8/2",garc(wild)}});
++ Catalog c7;assert(c7.Init(Identify(0x0004000000164800ULL),reader(rom7),rom7.size()));assert(c7.zones[0].area==1&&c7.zones[1].area==0);assert(c7.ForZone(0)->at(0).species==25&&c7.ForZone(1)->at(0).species==6);assert(c7.ForZone(0)->at(1).species==26);std::cout<<"OK Gen VII zone -> world -> encounter area, day/night tables\n";
++ auto lz=LZ11({0x11,0x06,0,0,0x10,'a','b','c',0x20,0x02});assert(std::string(lz.begin(),lz.end())=="abcabc");assert(LZ11({0x11,1,0,0,0x80,0x20,0xff}).empty());std::cout<<"OK bounded LZ11 and malformed input rejection\n";
++}
+diff --git a/red-tests/toolbar.cpp b/red-tests/toolbar.cpp
+new file mode 100644
+index 0000000..8a00ad3
+--- /dev/null
++++ b/red-tests/toolbar.cpp
+@@ -0,0 +1,21 @@
++#include "citra_qt/red_toolbar.h"
++#include <QApplication>
++#include <cassert>
++int main(int argc,char**argv){
++ QApplication app(argc,argv);
++ RedNative::Toolbar bar(nullptr,QStringLiteral("Kalos"));
++ assert(!RedNative::BrandIcon().pixmap(32,32).isNull());
++ int changes=0;
++ QObject::connect(bar.volume,&QSlider::valueChanged,[&]{++changes;});
++ bar.Sync(72,false,150);
++ assert(!changes && bar.volume->value()==72 && bar.speed->text()==QStringLiteral("×1.5"));
++ bar.volume->setValue(42);
++ assert(changes==1);
++ int rate=100;
++ for(int expected:{150,200,300,400,100}){
++  rate=bar.Next(rate,false);assert(rate==expected);
++  assert(bar.Next(rate,true)==100);
++ }
++ bar.resize(1100,52);bar.show();app.processEvents();
++ assert(bar.grab().save(QStringLiteral("barra.png")));
++}
+diff --git a/red-tests/tracking.cpp b/red-tests/tracking.cpp
+new file mode 100644
+index 0000000..26aa198
+--- /dev/null
++++ b/red-tests/tracking.cpp
+@@ -0,0 +1,42 @@
++#include "fixtures.h"
++#include "common/red_tracking.h"
++int main(){
++    const Game game=Identify(0x0004000000055E00ULL);
++    Bytes zones(112);
++    auto rom=fs({{"a/0/1/2",garc({make6(25),make6(6),zones})}});
++    Catalog catalog;
++    assert(catalog.Init(game,reader(rom),rom.size()));
++    auto data=ram(game.parties[0]);
++    for(unsigned i=2;i<6;i++){
++        auto member=mon(0x12340001+(i<<13),i==5?25:6,70);
++        auto* slot=data.data()+Lead+i*Stride;
++        std::copy_n(member.data(),pk::STORED,slot);
++        std::copy_n(member.data()+pk::STORED,pk::SLOT-pk::STORED,slot+StatsAt);
++    }
++    auto read=[&](U32 a,std::span<Byte>b){
++        if(a==game.zone){pk::put16(b.data(),0);return true;}
++        if(a!=game.parties[0]-Lead||b.size()!=data.size())return false;
++        std::copy(data.begin(),data.end(),b.begin());return true;
++    };
++    Tracker t;
++    for(int n=1;n<=6;n++){
++        data[0x18]=n;
++        auto s=ReadLive(game,read,2);
++        assert(s.valid && s.party.size()==size_t(n));
++        t.Publish(s,catalog);t.Publish(s,catalog);
++        assert(t.Copy().team_slots.at(0)==(n==1?0u:n<6?2u:34u));
++    }
++    auto s=ReadLive(game,read,2);
++    s.party[1].egg=true;t.Publish(s,catalog);
++    assert(t.Copy().team_slots.at(0)==32u);
++    auto original=catalog.wild.read;
++    catalog.wild.read=[](U64,std::span<Byte>){return false;};
++    s.zone=1;t.Publish(s,catalog);t.Publish(s,catalog);
++    assert(!t.Copy().route->rows && t.Copy().party.size()==6);
++    catalog.wild.read=original;
++    for(int i=0;i<8;i++)t.Publish(s,catalog);
++    assert(t.Copy().route->rows->at(0).species==6);
++    s.ambiguous=true;t.Publish(s,catalog);
++    assert(!t.Copy().valid && !t.Copy().route && t.Copy().party.empty());
++    std::cout<<"OK 1-6 slots, duplicates, eggs, failed table read, retry, ambiguity\n";
++}
+diff --git a/src/citra_meta/CMakeLists.txt b/src/citra_meta/CMakeLists.txt
+index 5b69743..cfc3ba6 100644
+--- a/src/citra_meta/CMakeLists.txt
++++ b/src/citra_meta/CMakeLists.txt
+@@ -5,6 +5,9 @@ add_executable(citra_meta
+ )
+ 
+ set_target_properties(citra_meta PROPERTIES OUTPUT_NAME "azahar")
++if(WIN32)
++    set_target_properties(citra_meta PROPERTIES OUTPUT_NAME "PokeLink")
++endif()
+ 
+ if (BSD STREQUAL "NetBSD")
+     include(DisablePaxMprotect)
+diff --git a/src/citra_qt/CMakeLists.txt b/src/citra_qt/CMakeLists.txt
+index 8723f05..47dc3cb 100644
+--- a/src/citra_qt/CMakeLists.txt
++++ b/src/citra_qt/CMakeLists.txt
+@@ -302,7 +302,7 @@ endif()
+ create_target_directory_groups(citra_qt)
+ 
+ target_link_libraries(citra_qt PRIVATE audio_core citra_common citra_core input_common network video_core)
+-target_link_libraries(citra_qt PUBLIC Boost::boost Qt6::Widgets)
++target_link_libraries(citra_qt PUBLIC Boost::boost Qt6::Widgets Qt6::WebEngineWidgets)
+ target_link_libraries(citra_qt PRIVATE nihstro-headers Qt6::Multimedia Qt6::Concurrent)
+ target_link_libraries(citra_qt PRIVATE ${PLATFORM_LIBRARIES} Threads::Threads)
+ 
+diff --git a/src/citra_qt/RED_MODELOS.md b/src/citra_qt/RED_MODELOS.md
+new file mode 100644
+index 0000000..80f625b
+--- /dev/null
++++ b/src/citra_qt/RED_MODELOS.md
+@@ -0,0 +1,12 @@
++# RED — modelos animados locales
++El panel usa el identificador numérico del Pokémon, la forma, la generación, el género y la variante variocolor leídos de la memoria emulada. Los identificadores base (1–807) son compatibles con los nombres de Showdown. No depende de una conexión a internet ni descarga o distribuye gráficos ajenos.
++## Configuración única
++- Colocar una colección de gráficos propios/autorizados en `%LOCALAPPDATA%/PokemonRED/Perfil05/Modelos` o en la carpeta `Modelos` junto al ejecutable, o seleccionar su raíz con **Modelos…**.
++- Se acepta una raíz con `sprites/ani`, `ani`, `gen5ani`, `gen5` y las carpetas `ani-shiny`, `gen5ani-shiny`, `gen5-shiny`. También es posible seleccionar directamente la carpeta ani.
++- Se admiten los nombres Showdown (por ejemplo `charizard-megax.gif`) y overrides numéricos (`6-1.gif`, `25.png`); los nombres de género usan `-f`. Variocolor: carpeta `ani-shiny` o sufijo `-shiny`. Para una forma no contenida en la tabla se admite el nombre numérico con su índice exacto, por ejemplo `123-2.gif`. No se cambia automáticamente una forma por una animación de la forma base desconocida.
++- Si falta el archivo se muestra el número de especie, no un gráfico de otro Pokémon. Elegir de nuevo la carpeta actualiza la caché. La colección debe ser proporcionada por el usuario y contar con los permisos correspondientes.
++- GIF nativo Qt, proporción conservada, decodificación al hacerse visible, pausa al salir del área, PNG estático en caché, sin captura de pantalla. La existencia y cabecera de archivos se verifica y cachea. Los casos de formas y variantes no representadas por el nombre estándar de Showdown pueden usar un nombre numérico local.
++## Pruebas
++`red_model_test.cpp`: prueba Qt autónoma de la tabla de 807 nombres, formas representativas, variantes, caché local, archivos malformados y GIF de dos cuadros de fabricación propia. No requiere ROM ni contiene gráficos del juego.
++## Referencias
++Identificadores de especies y regla de nombres de archivo: smogon/pokemon-showdown (data/pokedex.ts) y pokemon-showdown-client (battle-dex-data.ts, battle-dex.ts), MIT. La tabla de identificadores incluye el aviso MIT. Índices de formas: PKHeX, PKHeX.Core/PKM/Util/Conversion/FormConverter.cs, GPL-3.0. Los nombres de referencia no conceden permisos sobre los sprites ni sobre las marcas.
+diff --git a/src/citra_qt/bootmanager.cpp b/src/citra_qt/bootmanager.cpp
+index 5e591b8..e1a29a3 100644
 --- a/src/citra_qt/bootmanager.cpp
 +++ b/src/citra_qt/bootmanager.cpp
 @@ -1,3 +1,4 @@
@@ -5,7 +350,7 @@
  // Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project
  // Licensed under GPLv3 or any later version
  // Refer to the LICENSE.txt file included.
-@@ -116,6 +117,7 @@
+@@ -116,6 +117,7 @@ void EmuThread::run() {
                  emit DebugModeLeft();
  
              const Core::System::ResultStatus result = system.RunLoop();
@@ -13,6 +358,8 @@
              if (result == Core::System::ResultStatus::ShutdownRequested) {
                  // Notify frontend we shutdown
                  emit ErrorThrown(result, "");
+diff --git a/src/citra_qt/citra_qt.cpp b/src/citra_qt/citra_qt.cpp
+index f60a108..27b7c12 100644
 --- a/src/citra_qt/citra_qt.cpp
 +++ b/src/citra_qt/citra_qt.cpp
 @@ -2,6 +2,11 @@
@@ -37,7 +384,7 @@
  #include "citra_qt/qt_image_interface.h"
  #include "citra_qt/qt_swizzle.h"
  #include "citra_qt/uisettings.h"
-@@ -571,6 +579,33 @@
+@@ -571,6 +579,33 @@ GMainWindow::~GMainWindow() {
      Network::Shutdown();
  }
  
@@ -71,7 +418,7 @@
  void GMainWindow::InitializeWidgets() {
      render_window = new GRenderWindow(this, emu_thread.get(), system, false);
      secondary_window = new GRenderWindow(this, emu_thread.get(), system, true);
-@@ -582,11 +617,76 @@
+@@ -582,11 +617,76 @@ void GMainWindow::InitializeWidgets() {
      ui->action_Dump_Video->setVisible(false);
  #endif
      game_list = new GameList(*play_time_manager, this);
@@ -150,7 +497,7 @@
  
      loading_screen = new LoadingScreen(this);
      loading_screen->hide();
-@@ -594,6 +694,7 @@
+@@ -594,6 +694,7 @@ void GMainWindow::InitializeWidgets() {
      connect(loading_screen, &LoadingScreen::Hidden, this, [&] {
          loading_screen->Clear();
          if (emulation_running) {
@@ -158,7 +505,16 @@
              render_window->show();
              render_window->setFocus();
              render_window->activateWindow();
-@@ -1220,6 +1321,87 @@
+@@ -866,6 +967,8 @@ void GMainWindow::InitializeSaveStateMenuActions() {
+         actions_load_state[0]->trigger();
+     });
+ 
++    connect(ui->menu_Load_State, &QMenu::aboutToShow, this, &GMainWindow::UpdateSaveStates);
++    connect(ui->menu_Save_State, &QMenu::aboutToShow, this, &GMainWindow::UpdateSaveStates);
+     connect(ui->menu_Load_State->menuAction(), &QAction::hovered, this,
+             &GMainWindow::UpdateSaveStates);
+     connect(ui->menu_Save_State->menuAction(), &QAction::hovered, this,
+@@ -1220,6 +1323,87 @@ void GMainWindow::ConnectWidgetEvents() {
  }
  
  void GMainWindow::ConnectMenuEvents() {
@@ -246,7 +602,7 @@
      const auto connect_menu = [&](QAction* action, const auto& event_fn,
                                    QAction::MenuRole role = QAction::NoRole) {
          action->setMenuRole(role);
-@@ -1652,11 +1834,44 @@
+@@ -1652,11 +1836,66 @@ void GMainWindow::BootGame(const QString& filename) {
      game_list->SaveInterfaceLayout();
      config->Save();
  
@@ -271,6 +627,28 @@
 +        ui->horizontalLayout->removeWidget(render_window);
 +        red_panel=new RedNative::NativePanel(this,native_session);
 +        red_panel->Attach(render_window,secondary_window);
++        auto* bar = red_panel->bar;
++        bar->load->setMenu(ui->menu_Load_State);
++        bar->save->setMenu(ui->menu_Save_State);
++        connect(bar->fullscreen, &QPushButton::clicked, ui->action_Fullscreen, &QAction::trigger);
++        connect(bar->mute, &QPushButton::clicked, this, &GMainWindow::OnMute);
++        connect(bar->volume, &QSlider::valueChanged, volume_slider, &QSlider::setValue);
++        connect(bar->speed, &QPushButton::clicked, this, [this] {
++            auto room = Network::GetRoomMember().lock();
++            auto& limit = Settings::values.frame_limit;
++            SetTurboEnabled(false);
++            limit.SetValue(static_cast<u16>(RedNative::Toolbar::Next(
++                limit.GetValue(), room && room->IsConnected())));
++            UpdateStatusBar();
++        });
++        auto sync = [bar] {
++            bar->Sync(qRound(Settings::values.volume.GetValue()*100),
++                      Settings::values.audio_muted, Settings::values.frame_limit.GetValue());
++        };
++        auto* refresh = new QTimer(bar);
++        connect(refresh, &QTimer::timeout, bar, sync);
++        refresh->start(200);
++        sync();
 +        ui->horizontalLayout->addWidget(red_panel);
 +        red_panel->hide();
 +        RedNative::live_session.store(native_session);
@@ -281,19 +659,17 @@
 +        PokeLink::active.reset();
          render_window->ReleaseRenderTarget();
          secondary_window->ReleaseRenderTarget();
--        return;
--    }
 +        if(red_panel){
 +            red_panel->Detach(render_window,secondary_window);ui->horizontalLayout->removeWidget(red_panel);delete red_panel;red_panel=nullptr;
 +            RedNative::live_session.store({});red_mode.leave();ui->action_Single_Window_Mode->setEnabled(true);ui->action_Single_Window_Mode->setChecked(red_mode.was_single);ToggleWindowMode();SyncMenuUISettings();
 +        }
-+        return;
-+    }
+         return;
+     }
 +    if(auto native_session=RedNative::live_session.load())native_session->ReadCatalog(system);
  
      // Set everything up
      if (movie_record_on_start) {
-@@ -1717,8 +1932,8 @@
+@@ -1717,8 +1956,8 @@ void GMainWindow::BootGame(const QString& filename) {
      // Update the GUI
      registersWidget->OnDebugModeEntered();
      if (ui->action_Single_Window_Mode->isChecked()) {
@@ -304,7 +680,7 @@
      }
      status_bar_update_timer.start(1000);
  
-@@ -1762,6 +1977,7 @@
+@@ -1762,6 +2001,7 @@ void GMainWindow::ShutdownGame() {
      discord_rpc->Pause();
  #endif
  
@@ -312,7 +688,7 @@
      emu_thread->RequestStop();
  
      // Release emu threads from any breakpoints
-@@ -1788,6 +2004,15 @@
+@@ -1788,6 +2028,15 @@ void GMainWindow::ShutdownGame() {
      emu_thread = nullptr;
  
      system.EjectCartridge();
@@ -328,7 +704,7 @@
  
      OnCloseMovie();
  
-@@ -1807,12 +2032,9 @@
+@@ -1807,12 +2056,9 @@ void GMainWindow::ShutdownGame() {
      loading_screen->hide();
      loading_screen->Clear();
  
@@ -344,7 +720,7 @@
  
      setMouseTracking(false);
  
-@@ -1843,6 +2065,12 @@
+@@ -1843,6 +2089,12 @@ void GMainWindow::ShutdownGame() {
      // When closing the game, destroy the GLWindow to clear the context after the game is closed
      render_window->ReleaseRenderTarget();
      secondary_window->ReleaseRenderTarget();
@@ -357,7 +733,7 @@
  }
  
  #ifdef ENABLE_DEVELOPER_OPTIONS
-@@ -2393,8 +2621,6 @@
+@@ -2393,8 +2645,6 @@ void GMainWindow::OnGameListAddDirectory() {
  }
  
  void GMainWindow::OnGameListShowList(bool show) {
@@ -366,7 +742,7 @@
      game_list->setVisible(show);
      game_list_placeholder->setVisible(!show);
  };
-@@ -2899,6 +3125,7 @@
+@@ -2899,6 +3149,7 @@ void GMainWindow::HideFullscreen() {
  }
  
  void GMainWindow::ToggleWindowMode() {
@@ -374,7 +750,7 @@
      if (ui->action_Single_Window_Mode->isChecked()) {
          // Render in the main window...
          UISettings::values.renderwindow_geometry = render_window->saveGeometry();
-@@ -2907,7 +3134,7 @@
+@@ -2907,7 +3158,7 @@ void GMainWindow::ToggleWindowMode() {
          if (emulation_running) {
              render_window->setVisible(true);
              render_window->setFocus();
@@ -383,7 +759,7 @@
          }
  
      } else {
-@@ -2917,12 +3144,13 @@
+@@ -2917,12 +3168,13 @@ void GMainWindow::ToggleWindowMode() {
          if (emulation_running) {
              render_window->setVisible(true);
              render_window->restoreGeometry(UISettings::values.renderwindow_geometry);
@@ -398,7 +774,7 @@
      if (!emulation_running) {
          return;
      }
-@@ -2942,6 +3170,7 @@
+@@ -2942,6 +3194,7 @@ void GMainWindow::UpdateSecondaryWindowVisibility() {
  }
  
  void GMainWindow::ChangeScreenLayout() {
@@ -406,7 +782,7 @@
      Settings::LayoutOption new_layout = Settings::LayoutOption::Default;
      if (ui->action_Screen_Layout_Default->isChecked()) {
          new_layout = Settings::LayoutOption::Default;
-@@ -3038,6 +3267,7 @@
+@@ -3038,6 +3291,7 @@ void GMainWindow::AdjustSpeedLimit(bool increase) {
  }
  
  void GMainWindow::ToggleScreenLayout() {
@@ -414,7 +790,7 @@
      const Settings::LayoutOption new_layout = []() {
          const Settings::LayoutOption current_layout = Settings::values.layout_option.GetValue();
          std::vector<Settings::LayoutOption> layouts_to_cycle =
-@@ -3065,11 +3295,13 @@
+@@ -3065,11 +3319,13 @@ void GMainWindow::ToggleScreenLayout() {
  }
  
  void GMainWindow::OnSwapScreens() {
@@ -428,32 +804,36 @@
      Settings::values.upright_screen = ui->action_Screen_Layout_Upright_Screens->isChecked();
      system.ApplySettings();
  }
-@@ -4619,9 +4851,9 @@
+@@ -4619,12 +4875,12 @@ void GMainWindow::UpdateWindowTitle() {
      const QString full_name = QString::fromUtf8(Common::g_build_fullname);
  
      if (game_title.isEmpty()) {
 -        setWindowTitle(QStringLiteral("Azahar %1").arg(full_name));
-+        setWindowTitle(QStringLiteral("PokeLink 0.2  |  Azahar %1").arg(full_name));
++        setWindowTitle(QStringLiteral("PokéLink · RED 0.6 dev · %1").arg(full_name));
      } else {
 -        setWindowTitle(QStringLiteral("Azahar %1 | %2").arg(full_name, game_title));
-+        setWindowTitle(QStringLiteral("PokeLink | Azahar %1 | %2").arg(full_name, game_title));
++        setWindowTitle(QStringLiteral("PokéLink · RED %1 | %2").arg(full_name, game_title));
          render_window->setWindowTitle(
-             QStringLiteral("Azahar %1 | %2 | %3").arg(full_name, game_title, tr("Primary Window")));
-         secondary_window->setWindowTitle(QStringLiteral("Azahar %1 | %2 | %3")
-@@ -4632,9 +4864,9 @@
+-            QStringLiteral("Azahar %1 | %2 | %3").arg(full_name, game_title, tr("Primary Window")));
+-        secondary_window->setWindowTitle(QStringLiteral("Azahar %1 | %2 | %3")
++            QStringLiteral("PokéLink %1 | %2 | %3").arg(full_name, game_title, tr("Primary Window")));
++        secondary_window->setWindowTitle(QStringLiteral("PokéLink %1 | %2 | %3")
+                                              .arg(full_name, game_title, tr("Secondary Window")));
+     }
+ }
+@@ -4632,9 +4888,9 @@ void GMainWindow::UpdateWindowTitle() {
  void GMainWindow::UpdateUISettings() {
      if (!ui->action_Fullscreen->isChecked()) {
          UISettings::values.geometry = saveGeometry();
 -        UISettings::values.renderwindow_geometry = render_window->saveGeometry();
--    }
--    if (!secondary_window->isFullScreen()) {
 +        if(!red_panel) UISettings::values.renderwindow_geometry = render_window->saveGeometry();
-+    }
+     }
+-    if (!secondary_window->isFullScreen()) {
 +    if (!red_panel && !secondary_window->isFullScreen()) {
          UISettings::values.secondarywindow_geometry = secondary_window->saveGeometry();
      }
      UISettings::values.state = saveState();
-@@ -4642,7 +4874,7 @@
+@@ -4642,7 +4898,7 @@ void GMainWindow::UpdateUISettings() {
      UISettings::values.microprofile_geometry = microProfileDialog->saveGeometry();
      UISettings::values.microprofile_visible = microProfileDialog->isVisible();
  #endif
@@ -462,9 +842,11 @@
      UISettings::values.fullscreen = ui->action_Fullscreen->isChecked();
      UISettings::values.display_titlebar = ui->action_Display_Dock_Widget_Headers->isChecked();
      UISettings::values.show_filter_bar = ui->action_Show_Filter_Bar->isChecked();
+diff --git a/src/citra_qt/multiplayer/host_room.cpp b/src/citra_qt/multiplayer/host_room.cpp
+index bd98a3d..229ca18 100644
 --- a/src/citra_qt/multiplayer/host_room.cpp
 +++ b/src/citra_qt/multiplayer/host_room.cpp
-@@ -140,7 +140,7 @@
+@@ -140,7 +140,7 @@ void HostRoomWindow::Host() {
  
          auto game_name = ui->game_list->currentData(GameListItemPath::FullPathRole).toString();
          auto game_id = ui->game_list->currentData(GameListItemPath::ProgramIdRole).toLongLong();
@@ -473,7 +855,7 @@
          auto password = ui->password->text().toStdString();
          const bool is_public = ui->host_type->currentIndex() == 0;
          Network::Room::BanList ban_list{};
-@@ -210,7 +210,7 @@
+@@ -210,7 +210,7 @@ void HostRoomWindow::Host() {
          UISettings::values.max_player = ui->max_player->value();
  
          UISettings::values.host_type = ui->host_type->currentIndex();
@@ -482,7 +864,7 @@
                                             ? ui->port->text()
                                             : QString::number(Network::DefaultRoomPort);
          UISettings::values.room_description = ui->room_description->toPlainText();
-@@ -242,7 +242,7 @@
+@@ -242,7 +242,7 @@ QVariant ComboBoxProxyModel::data(const QModelIndex& idx, int role) const {
      full_path =
          QSortFilterProxyModel::data(idx, GameListItemPath::FullPathRole).toString().toStdString();
      if (full_path == "%none%") {
@@ -491,6 +873,9 @@
      } else {
          std::string filename;
          Common::SplitPath(full_path, nullptr, &filename, nullptr);
+diff --git a/src/citra_qt/pokelink_cloud.h b/src/citra_qt/pokelink_cloud.h
+new file mode 100644
+index 0000000..a8492e5
 --- /dev/null
 +++ b/src/citra_qt/pokelink_cloud.h
 @@ -0,0 +1,391 @@
@@ -885,6 +1270,9 @@
 +    }
 +};
 +}
+diff --git a/src/citra_qt/pokelink_home.h b/src/citra_qt/pokelink_home.h
+new file mode 100644
+index 0000000..7216f34
 --- /dev/null
 +++ b/src/citra_qt/pokelink_home.h
 @@ -0,0 +1,340 @@
@@ -1228,6 +1616,9 @@
 +    void resizeEvent(QResizeEvent* e) override {QWidget::resizeEvent(e);updateChoice();}
 +};
 +}
+diff --git a/src/citra_qt/pokelink_qt.h b/src/citra_qt/pokelink_qt.h
+new file mode 100644
+index 0000000..23c97f8
 --- /dev/null
 +++ b/src/citra_qt/pokelink_qt.h
 @@ -0,0 +1,25 @@
@@ -1256,6 +1647,585 @@
 +    return false;
 +}
 +}
+diff --git a/src/citra_qt/red_game_panel.h b/src/citra_qt/red_game_panel.h
+new file mode 100644
+index 0000000..ba74a0a
+--- /dev/null
++++ b/src/citra_qt/red_game_panel.h
+@@ -0,0 +1,193 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include "citra_qt/red_toolbar.h"
++#include "common/red_tracking.h"
++#include <QDialog>
++#include <memory>
++#include "citra_qt/red_native_labels.h"
++#include "citra_qt/red_model_library.h"
++
++#include <QApplication>
++#include <QCoreApplication>
++#include <QDir>
++#include <QFileInfo>
++#include <QFileDialog>
++#include <QFrame>
++#include <QHBoxLayout>
++#include <QLabel>
++#include <QMovie>
++#include <QProgressBar>
++#include <QPushButton>
++#include <QScrollArea>
++#include <QStandardPaths>
++#include <QTimer>
++#include <QToolTip>
++#include <QVBoxLayout>
++#include <QSettings>
++#include <QMouseEvent>
++#include <QRegularExpression>
++#include <QPixmap>
++#include <QPixmapCache>
++#include <QVariant>
++
++namespace RedNative {
++inline QString Txt(const char*s){return QString::fromUtf8(s);}
++inline QString Number(int n){return QString::number(n);}
++struct Labels{
++ QStringList species=Txt(RedNative::species).split(QChar(u'\n')),moves=Txt(RedNative::moves).split(QChar(u'\n')),abilities=Txt(RedNative::abilities).split(QChar(u'\n')),items=Txt(RedNative::items).split(QChar(u'\n')),loc6=Txt(locations6).split(QChar(u'\n')),loc7=Txt(locations7).split(QChar(u'\n'));
++ static QString Name(const QStringList& list,int id){return id>=0&&id<list.size()&&!list[id].isEmpty()?list[id]:QStringLiteral("#")+Number(id);}
++};
++inline const Labels labels{};
++class Sprite:public QLabel{
++ QMovie* movie=nullptr; ModelLibrary* library=nullptr; ModelRequest request{};unsigned revision=0;bool attempted=false;
++ void ClearMovie(){if(movie){movie->stop();setMovie(nullptr);delete movie;movie=nullptr;}clear();}
++public:
++ explicit Sprite(QWidget*p):QLabel(p){setFixedSize(44,44);setAlignment(Qt::AlignCenter);}
++ void UpdateAnimation(){
++  const bool active=isVisible()&&!visibleRegion().isEmpty();
++  if(!active){if(movie&&movie->state()==QMovie::Running)movie->setPaused(true);return;}
++  if(movie){if(movie->state()==QMovie::Paused)movie->setPaused(false);return;}
++  if(attempted||!library||request.species<=0)return;attempted=true;
++  for(const auto& path:library->Resolve(request)){
++   QImageReader reader(path);const auto scaled=reader.size().scaled(size(),Qt::KeepAspectRatio);
++   if(path.endsWith(QStringLiteral(".gif"),Qt::CaseInsensitive)){
++    auto*m=new QMovie(path,QByteArray(),this);
++    if(!m->isValid()){delete m;continue;}
++    movie=m;movie->setScaledSize(scaled);movie->setCacheMode(QMovie::CacheNone);setMovie(movie);movie->start();setToolTip({});return;
++   }
++   auto key=path+QStringLiteral("|")+Number(scaled.width())+QStringLiteral("x")+Number(scaled.height());
++   QPixmap pix;if(!QPixmapCache::find(key,&pix)){reader.setScaledSize(scaled);pix=QPixmap::fromImage(reader.read());if(!pix.isNull())QPixmapCache::insert(key,pix);}
++   if(!pix.isNull()){setPixmap(pix);setToolTip({});return;}
++  }
++  setText(request.egg?Txt("Huevo"):QStringLiteral("#")+Number(request.species));
++  setToolTip(Txt("No hay un gráfico local compatible con esta especie, forma o variante."));
++ }
++ void Load(ModelRequest r,ModelLibrary& lib){
++  if(library==&lib&&request==r&&revision==lib.Version())return;
++  ClearMovie();request=r;library=&lib;revision=lib.Version();attempted=false;setToolTip({});
++  if(r.species>0)setText(r.egg?Txt("Huevo"):QStringLiteral("#")+Number(r.species));
++  UpdateAnimation();
++ }
++};
++class PartyCard:public QFrame{
++ QDialog* pinned = new QDialog(this);
++ QLabel* details = new QLabel(pinned);
++ Sprite* sprite;QLabel* name;QLabel* level;QProgressBar* hp;QTimer timer;std::optional<pk::Mon> value;
++ QString Detail()const{
++  if(!value)return{};const auto&m=*value;QString s=QStringLiteral("<div style='min-width:250px'><b style='font-size:17px'>")+Labels::Name(labels.species,m.species).toHtmlEscaped()+QStringLiteral("</b><br>")+Txt("Nivel ")+Number(m.level)+Txt(" · PS ")+Number(m.hp)+QStringLiteral("/")+Number(m.maxhp)+QStringLiteral("<hr>");
++  s+=Txt("<b>Habilidad:</b> ")+Labels::Name(labels.abilities,m.ability).toHtmlEscaped()+QStringLiteral("<br>")+Txt("<b>Objeto:</b> ")+Labels::Name(labels.items,m.item).toHtmlEscaped()+QStringLiteral("<hr>")+Txt("<b>Estadísticas</b><br>");
++  static constexpr const char* stat[]={"Ataque","Defensa","Velocidad","At. Esp.","Def. Esp."};
++  for(int i=0;i<5;i++)s+=Txt(stat[i])+QStringLiteral(": ")+Number(m.stats[i])+QStringLiteral(" &nbsp; ");
++  s+=Txt("<hr><b>Movimientos</b><br>");for(int i=0;i<4;i++)if(m.moves[i])s+=Labels::Name(labels.moves,m.moves[i]).toHtmlEscaped()+QStringLiteral(" · ")+Number(m.pp[i])+Txt(" PP<br>");return s+QStringLiteral("</div>");
++ }
++public:
++ explicit PartyCard(QWidget*p):QFrame(p){
++  pinned->setWindowTitle(Txt("Ficha del equipo"));
++  pinned->setWindowFlag(Qt::Tool);
++  pinned->setStyleSheet(Txt("QDialog{background:#151e30;} QLabel{color:#eef4ff;font-size:14px;}"));
++  auto* info = new QVBoxLayout(pinned);
++  info->setContentsMargins(20,20,20,20);
++  details->setWordWrap(true);
++  details->setFixedWidth(340);
++  info->addWidget(details);
++  info->addWidget(new QLabel(Txt("Esc para cerrar"),pinned));
++  setCursor(Qt::PointingHandCursor);
++  setObjectName(QStringLiteral("redCard"));auto* h=new QHBoxLayout(this);h->setContentsMargins(5,4,5,4);h->setSpacing(5);sprite=new Sprite(this);h->addWidget(sprite);auto*v=new QVBoxLayout;v->setSpacing(1);name=new QLabel(Txt("—"),this);name->setStyleSheet(QStringLiteral("font-weight:600;font-size:12px;"));level=new QLabel(this);hp=new QProgressBar(this);hp->setTextVisible(false);hp->setFixedHeight(5);v->addWidget(name);v->addWidget(level);v->addWidget(hp);h->addLayout(v,1);hp->hide();timer.setSingleShot(true);timer.setInterval(1000);
++  connect(&timer,&QTimer::timeout,this,[this]{if(value&&!pinned->isVisible()&&underMouse())QToolTip::showText(mapToGlobal(QPoint(-15,height()/2)),Detail(),this,rect(),10000);});
++ }
++ void UpdateAnimation(){sprite->UpdateAnimation();}
++ void Set(std::optional<pk::Mon> m,ModelLibrary& library,int gen){
++  if(!m||!value||m->ec!=value->ec||m->pid!=value->pid)pinned->hide();
++  value=std::move(m);
++  if(pinned->isVisible()){details->setText(Detail());pinned->adjustSize();}
++  if(!value){name->setText(Txt("—"));level->clear();hp->hide();sprite->Load({},library);return;}
++  auto&v=*value;sprite->Load({v.species,v.form,gen,v.gender,v.shiny,v.egg},library);name->setText(v.egg?Txt("Huevo"):Labels::Name(labels.species,v.species));level->setText(Txt("Nv. ")+Number(v.level)+Txt("  ·  ")+Number(v.hp)+QStringLiteral("/")+Number(v.maxhp));hp->setRange(0,std::max(1,v.maxhp));hp->setValue(v.hp);hp->show();
++ }
++protected:
++ void mousePressEvent(QMouseEvent* event) override {
++  if(event->button()!=Qt::LeftButton||!value){QFrame::mousePressEvent(event);return;}
++  timer.stop();
++  QToolTip::hideText();
++  if(pinned->isVisible()){pinned->hide();return;}
++  details->setText(Detail());
++  pinned->adjustSize();
++  pinned->show();
++  pinned->raise();
++  pinned->activateWindow();
++ }
++ void hideEvent(QHideEvent* event) override {
++  timer.stop();
++  pinned->hide();
++  QFrame::hideEvent(event);
++ }
++ void enterEvent(QEnterEvent*e)override{QFrame::enterEvent(e);timer.start();}
++ void leaveEvent(QEvent*e)override{timer.stop();QToolTip::hideText();QFrame::leaveEvent(e);}
++};
++template<class Session> class GamePanel:public QWidget{
++ QHBoxLayout* main;QVBoxLayout* right;QHBoxLayout* columns;QVBoxLayout* encounterList;QLabel* source;QLabel* location;QLabel* empty;std::array<PartyCard*,6> cards{};QTimer timer;std::vector<Sprite*> encounterSprites;std::shared_ptr<Session> session;ModelLibrary modelLibrary{ModelDir()};std::shared_ptr<const RouteData> displayed;std::vector<QWidget*> routeRows;int prevZone=-2;std::vector<pk::Mon> prior;
++public:
++ Toolbar* bar;
++ QLabel* teamTitle;
++ QWidget *large=nullptr,*small=nullptr;
++ explicit GamePanel(QWidget*parent,std::shared_ptr<Session>s):QWidget(parent),session(std::move(s)){
++  setObjectName(QStringLiteral("redNativePanel"));setStyleSheet(QStringLiteral("#redNativePanel{background:#101520;color:#e7eefc;} #redNativePanel QLabel{color:#e7eefc;} QFrame#redCard{background:#222b3a;border:1px solid #354359;border-radius:7px;} #redNativePanel QProgressBar{border:0;background:#435066;border-radius:2px;} #redNativePanel QProgressBar::chunk{background:#42c99a;border-radius:2px;} #redNativePanel QScrollArea{border:0;background:#192132;} #redNativePanel QToolTip{background:#202c3f;color:white;}"));
++  auto* outer=new QVBoxLayout(this);
++  outer->setContentsMargins(0,0,0,0);
++  outer->setSpacing(0);
++  bar=new Toolbar(this,session->game.family==Family::XY?Txt("Kalos"):session->game.family==Family::ORAS?Txt("Hoenn"):Txt("Alola"));
++  outer->addWidget(bar);
++  connect(bar->swap, &QPushButton::clicked, this, &GamePanel::SwapScreens);
++  main=new QHBoxLayout;outer->addLayout(main,1);main->setContentsMargins(8,8,8,8);main->setSpacing(8);right=new QVBoxLayout;right->setSpacing(8);columns=new QHBoxLayout;columns->setSpacing(6);
++  auto* partyWidget=new QWidget(this);auto* team=new QVBoxLayout(partyWidget);team->setContentsMargins(0,0,0,0);team->setSpacing(5);auto* title=new QLabel(Txt("Equipo"),partyWidget);title->setStyleSheet(QStringLiteral("font-size:15px;font-weight:700;"));teamTitle=title;team->addWidget(title);for(auto&card:cards){card=new PartyCard(partyWidget);team->addWidget(card);}source=new QLabel(Txt("Esperando equipo…"),partyWidget);source->setWordWrap(true);source->setStyleSheet(QStringLiteral("font-size:10px;color:#9caec6;"));team->addWidget(source);team->addStretch();
++  auto* encounterWidget=new QWidget(this);auto* el=new QVBoxLayout(encounterWidget);el->setContentsMargins(0,0,0,0);el->setSpacing(4);auto* et=new QLabel(Txt("Encuentros"),encounterWidget);et->setStyleSheet(QStringLiteral("font-size:15px;font-weight:700;"));el->addWidget(et);location=new QLabel(Txt("Ubicación automática"),encounterWidget);location->setWordWrap(true);location->setStyleSheet(QStringLiteral("color:#81cfff;font-weight:600;"));el->addWidget(location);
++  auto* scroll=new QScrollArea(encounterWidget);scroll->setWidgetResizable(true);scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);auto* list=new QWidget(scroll);encounterList=new QVBoxLayout(list);encounterList->setContentsMargins(3,3,3,3);encounterList->setSpacing(4);empty=new QLabel(Txt("Esperando datos de la ROM…"),list);empty->setWordWrap(true);encounterList->addWidget(empty);encounterList->addStretch();scroll->setWidget(list);el->addWidget(scroll,1);
++  columns->addWidget(partyWidget,1);columns->addWidget(encounterWidget,1);auto* tools=new QHBoxLayout;auto* model=new QPushButton(Txt("Modelos…"),this);model->setToolTip(Txt("Elegir una colección local de sprites autorizados, como una carpeta Showdown sprites/ani."));tools->addWidget(model);tools->addStretch();connect(model,&QPushButton::clicked,this,[this]{auto chosen=QFileDialog::getExistingDirectory(this,Txt("Carpeta local de modelos GIF o PNG"),modelLibrary.Root());if(chosen.isEmpty())return;modelLibrary.Reset(chosen);QSettings(QStringLiteral("PokemonRED"),QStringLiteral("Motor")).setValue(QStringLiteral("models"),chosen);prevZone=-2;prior.clear();Refresh();});
++  right->addLayout(tools);right->addLayout(columns,1);main->addLayout(right,31);timer.setInterval(250);connect(&timer,&QTimer::timeout,this,[this]{Refresh();});
++ }
++ void SwapScreens(){
++  if(!large||!small)return;
++  main->removeWidget(large);right->removeWidget(small);
++  std::swap(large,small);
++  large->setMaximumHeight(QWIDGETSIZE_MAX);large->setMinimumHeight(0);
++  large->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Ignored);
++  small->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
++  main->insertWidget(0,large,69);right->addWidget(small,0);
++  FitSmall();layout()->invalidate();layout()->activate();
++ }
++ void FitSmall(){if(small)small->setFixedHeight(std::max(100,std::min(int(height()*.43),int((width()*.31-12)*(small==touch?.75:.60)))));}
++ QWidget* touch=nullptr;
++ void Attach(QWidget* primary,QWidget* secondary){large=primary;small=touch=secondary;primary->setParent(this);secondary->setParent(this);main->insertWidget(0,primary,69);right->addWidget(secondary,0);primary->setFocusPolicy(Qt::StrongFocus);secondary->setFocusPolicy(Qt::StrongFocus);primary->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Ignored);secondary->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);primary->hide();secondary->hide();}
++ void Begin(){show();timer.start();Refresh();}
++ void End(){timer.stop();hide();QToolTip::hideText();}
++ void Detach(QWidget* primary,QWidget* secondary){timer.stop();primary->hide();secondary->hide();main->removeWidget(large);right->removeWidget(small);large=small=touch=nullptr;secondary->setMinimumHeight(0);secondary->setMaximumHeight(QWIDGETSIZE_MAX);primary->setMinimumHeight(0);primary->setMaximumHeight(QWIDGETSIZE_MAX);primary->setParent(nullptr);secondary->setParent(nullptr);}
++ void Refresh(){
++  for(auto* card:cards)card->UpdateAnimation();
++  for(auto* sprite: encounterSprites)if(sprite)sprite->UpdateAnimation();
++  auto snap=session->Copy();teamTitle->setText(snap.valid?Txt("Equipo · %1/6").arg(int(snap.party.size())):Txt("Equipo · —/6"));if(!snap.valid){source->setText(snap.ambiguous?Txt("Lectura ambigua"):Txt("Esperando equipo compatible"));if(!prior.empty()){for(auto*c:cards)c->Set({},modelLibrary,session->game.gen);prior.clear();}}else{
++   source->setText(Txt("Memoria nativa · solo lectura"));if(!pk::sameTeam(prior,snap.party)||prior.empty()||!std::equal(prior.begin(),prior.end(),snap.party.begin(),snap.party.end(),[](const auto&a,const auto&b){return a.ot==b.ot&&a.pp==b.pp&&a.stats==b.stats&&a.maxhp==b.maxhp&&a.form==b.form&&a.egg==b.egg&&a.gender==b.gender&&a.shiny==b.shiny; })){for(size_t i=0;i<cards.size();i++)cards[i]->Set(i<snap.party.size()?std::optional<pk::Mon>(snap.party[i]):std::nullopt,modelLibrary,session->game.gen);prior=snap.party;}
++  }
++  if(prevZone==snap.zone && displayed==snap.route){
++   UpdateLinks(snap);
++   return;
++  }
++  displayed=snap.route;
++  routeRows.clear();
++  prevZone=snap.zone;encounterSprites.clear();while(encounterList->count()){auto* item=encounterList->takeAt(0);if(auto*w=item->widget())delete w;delete item;}auto msg=[&](QString t){auto*l=new QLabel(t,this);l->setWordWrap(true);encounterList->addWidget(l);};
++  if(!snap.catalog_ready){location->setText(Txt("Sin tabla de zonas"));msg(Txt("No se pudo leer el RomFS."));}
++  else if(!snap.route){location->setText(Txt("Detectando ubicación…"));msg(Txt("Los encuentros se actualizan al cambiar de mapa."));}
++  else{const auto& z=*snap.route;location->setText(Labels::Name(session->game.gen==6?labels.loc6:labels.loc7,z.place));const auto& rows=z.rows;if(!rows)msg(Txt("Zona sin tabla disponible"));else if(rows->empty())msg(Txt("Sin encuentros salvajes de esta tabla"));else for(auto&e:*rows){auto* row=new QWidget(this);auto* h=new QHBoxLayout(row);h->setContentsMargins(2,1,2,1);h->setSpacing(4);auto* icon=new Sprite(row);icon->setFixedSize(32,32);icon->Load({e.species,e.form,session->game.gen,2,false,false},modelLibrary);encounterSprites.push_back(icon);h->addWidget(icon);auto* l=new QLabel(Labels::Name(labels.species,e.species)+QStringLiteral("\n")+Txt(e.method.c_str())+Txt(" · Nv. ")+Number(e.lo)+(e.hi!=e.lo?QStringLiteral("–")+Number(e.hi):QString()),row);l->setWordWrap(true);l->setStyleSheet(QStringLiteral("font-size:10px;"));h->addWidget(l,1);routeRows.push_back(row);encounterList->addWidget(row);}}
++  encounterList->addStretch();
++  UpdateLinks(snap);
++ }
++ void UpdateLinks(const LinkedFrame& snap){
++  for(size_t i=0;i<routeRows.size() && i<snap.team_slots.size();++i){
++   auto* row=routeRows[i];
++   const unsigned mask=snap.team_slots[i];
++   if(row->property("teamSlots").toUInt()!=mask || !row->property("teamSlots").isValid())
++    row->setProperty("teamSlots",mask);
++  }
++ }
++protected:
++ void resizeEvent(QResizeEvent* e)override{QWidget::resizeEvent(e);FitSmall();}
++};
++}
+diff --git a/src/citra_qt/red_model_library.h b/src/citra_qt/red_model_library.h
+new file mode 100644
+index 0000000..08880d3
+--- /dev/null
++++ b/src/citra_qt/red_model_library.h
+@@ -0,0 +1,184 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include "citra_qt/red_model_names.h"
++#include <QCoreApplication>
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
++#include <QHash>
++#include <QImageReader>
++#include <QSettings>
++#include <QStandardPaths>
++#include <QStringList>
++#include <algorithm>
++
++namespace RedNative {
++inline QString S(std::string_view s) { return QString::fromLatin1(s.data(), qsizetype(s.size())); }
++inline QString BaseModel(int id) {
++    return id>0 && id<int(model_names.size()) ? S(model_names[id]) : QString();
++}
++inline QString TypeModel(int form) {
++    static constexpr std::string_view types[]={"","fighting","flying","poison","ground","rock","bug","ghost","steel","fire","water","grass","electric","psychic","ice","dragon","dark","fairy"};
++    return form>=0&&form<int(std::size(types))?S(types[form]):QString();
++}
++// PK6/7 form order (PKHeX FormConverter). Sprite naming follows Showdown's
++// baseSpecies identifier plus '-' and the normalized form identifier.
++inline QStringList Forms(int id,int form,int gen) {
++    const auto base=BaseModel(id);
++    if (base.isEmpty() || form<0 || form>31) return {};
++    auto at=[&](std::initializer_list<const char*> list)->QStringList{
++        if(form>=int(list.size())) return {};
++        auto f=QString::fromLatin1(*(list.begin()+form));
++        if(f.isEmpty())return {base};
++        return {base+QStringLiteral("-")+f};
++    };
++    switch(id){
++    case 6: case 150: return at({"","megax","megay"});
++    case 25: return gen==6?at({"","rockstar","belle","popstar","phd","libre","cosplay"}):at({"","original","hoenn","sinnoh","unova","kalos","alola","partner"});
++    case 201:
++        if(form==0)return {base,base+QStringLiteral("-a")};
++        if(form<26)return {base+QStringLiteral("-")+QChar(char16_t(u'a'+form))};
++        if(form==26)return {base+QStringLiteral("-exclamation"),base+QStringLiteral("-exclamationmark")};
++        if(form==27)return {base+QStringLiteral("-question"),base+QStringLiteral("-questionmark")};
++        return {};
++    case 351:return at({"","sunny","rainy","snowy"});
++    case 382:case 383:return at({"","primal"});
++    case 386:return at({"","attack","defense","speed"});
++    case 412:case 413:return at({"","sandy","trash"});
++    case 414:case 664:case 665:return {base}; // same appearance
++    case 421:return at({"","sunshine"});
++    case 422:case 423:return at({"","east"});
++    case 479:return at({"","heat","wash","frost","fan","mow"});
++    case 487:return at({"","origin"});
++    case 492:return at({"","sky"});
++    case 493:case 773: {
++        auto t=TypeModel(form);return form==0?QStringList{base}:t.isEmpty()?QStringList{}:QStringList{base+QStringLiteral("-")+t};
++    }
++    case 550:return at({"","bluestriped"});
++    case 555:return at({"","zen"});
++    case 585:case 586:return at({"","summer","autumn","winter"});
++    case 641:case 642:case 645:return at({"","therian"});
++    case 646:return at({"","white","black"});
++    case 647:return at({"","resolute"});
++    case 648:return at({"","pirouette"});
++    case 649:return at({"","douse","shock","burn","chill"});
++    case 658:return at({"","","ash"});
++    case 666:return at({"icysnow","polar","tundra","continental","garden","elegant","","modern","marine","archipelago","highplains","sandstorm","river","monsoon","savanna","sun","ocean","jungle","fancy","pokeball"});
++    case 669:case 671:return at({"","yellow","orange","blue","white"});
++    case 670:return at({"","yellow","orange","blue","white","eternal"});
++    case 676:return at({"","heart","star","diamond","debutante","matron","dandy","lareine","kabuki","pharaoh"});
++    case 678:return at({"","f"});
++    case 681:return at({"","blade"});
++    case 710:case 711:return at({"","small","large","super"});
++    case 716:return at({"neutral",""});
++    case 718:return at({"","10","10","","complete"});
++    case 720:return at({"","unbound"});
++    case 741:return at({"","pompom","pau","sensu"});
++    case 744:return at({"",""}); // dusk-capable Rockruff is visually ordinary
++    case 745:return at({"","midnight","dusk"});
++    case 746:return at({"","school"});
++    case 774:return at({"meteor","meteor","meteor","meteor","meteor","meteor","meteor","","orange","yellow","green","blue","indigo","violet"});
++    case 778:return at({"","busted","","busted"});
++    case 800:return at({"","duskmane","dawnwings","ultra"});
++    case 801:return at({"","original"});
++    default:break;
++    }
++    if(form==0)return {base};
++    if(gen==7){
++        switch(id){
++        case 19:case 26:case 27:case 28:case 37:case 38:case 50:case 51:
++        case 52:case 53:case 74:case 75:case 76:case 88:case 89:case 103:
++            return at({"","alola"});
++        case 20:case 105:return at({"","alola","alola"});
++        case 735:case 738:case 743:case 752:case 754:case 758:case 777:case 784:
++            return at({"",""}); // Totem scale differs, same sprite identifier
++        default:break;
++        }
++    }
++    static constexpr int mega[]={3,9,15,18,65,80,94,115,127,130,142,181,208,212,214,229,248,254,257,260,282,302,303,306,308,310,319,323,334,354,359,362,373,376,380,381,384,428,445,448,460,475,531,719};
++    if(form==1&&std::find(std::begin(mega),std::end(mega),id)!=std::end(mega))return {base+QStringLiteral("-mega")};
++    return {}; // numeric override is still accepted; never guess a different form
++}
++inline QString ModelDir() {
++    QSettings s(QStringLiteral("PokemonRED"),QStringLiteral("Motor"));
++    auto p=s.value(QStringLiteral("models")).toString();
++    if(!p.isEmpty() && QDir(p).exists()) return p;
++#ifdef _WIN32
++    auto app=QString::fromLocal8Bit(qgetenv("LOCALAPPDATA"));
++    if(!app.isEmpty()){
++        const auto profile=app+QStringLiteral("/PokemonRED/Perfil05");
++        QFile old(profile+QStringLiteral("/modelos.txt"));
++        if(old.open(QIODevice::ReadOnly)&&old.size()<8192){
++            p=QString::fromUtf8(old.readAll()).trimmed();if(QDir(p).exists())return p;
++        }
++        p=profile+QStringLiteral("/Modelos");
++        if(QDir(p).exists())return p;
++    }
++#endif
++    const auto portable=QCoreApplication::applicationDirPath()+QStringLiteral("/Modelos");
++    if(QDir(portable).exists())return portable;
++#ifdef _WIN32
++    if(!app.isEmpty())return app+QStringLiteral("/PokemonRED/Perfil05/Modelos");
++#endif
++    return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)+QStringLiteral("/PokemonRED/Modelos");
++}
++struct ModelRequest {
++    int species=0,form=0,gen=6,gender=2; bool shiny=false,egg=false;
++    bool operator==(const ModelRequest&) const = default;
++};
++class ModelLibrary {
++    QString root; QHash<QString,QStringList> cache; unsigned version=0;
++    static bool Candidate(const QString& path) {
++        QFileInfo f(path);if(!f.isFile()||!f.isReadable()||f.size()<=0||f.size()>16*1024*1024)return false;
++        QImageReader reader(path);auto size=reader.size();
++        return reader.canRead()&&size.isValid()&&size.width()<=2048&&size.height()<=2048;
++    }
++public:
++    explicit ModelLibrary(QString path={}){Reset(std::move(path));}
++    void Reset(QString path){root=QDir::cleanPath(path);cache.clear();++version;}
++    unsigned Version()const{return version;}
++    QString Root()const{return root;}
++    QStringList Resolve(ModelRequest r){
++        if(r.species<=0||r.species>=int(model_names.size()))return {};
++        const auto key=QStringLiteral("%1/%2/%3/%4/%5/%6").arg(r.species).arg(r.form).arg(r.gen).arg(r.gender).arg(r.shiny).arg(r.egg);
++        if(auto it=cache.constFind(key);it!=cache.constEnd())return *it;
++        QStringList names;
++        if(r.egg)names={QStringLiteral("egg")};
++        else{
++            auto canonical=Forms(r.species,r.form,r.gen);
++            auto numeric=QString::number(r.species);
++            auto overrideName=numeric+(r.form?QStringLiteral("-")+QString::number(r.form):QString());
++            for(const auto& n:canonical){
++                if(r.gender==1&&!n.endsWith(QStringLiteral("-f")))names<<n+QStringLiteral("-f");
++                names<<n;
++            }
++            names<<overrideName;
++            if(r.form==0)names<<QStringLiteral("model")+numeric<<numeric.rightJustified(3,QChar(u'0'));
++        }
++        names.removeDuplicates();
++        // A local Showdown root may be the collection, its sprites folder or ani itself.
++        QStringList roots{root,QDir(root).filePath(QStringLiteral("sprites"))};
++        const auto leaf=QFileInfo(root).fileName().toLower();
++        const bool shinyFolder=leaf==QStringLiteral("ani-shiny")||leaf==QStringLiteral("gen5ani-shiny")||leaf==QStringLiteral("gen5-shiny")||leaf==QStringLiteral("shiny");
++        if(leaf==QStringLiteral("ani")||leaf==QStringLiteral("gen5ani")||shinyFolder)
++            roots<<QFileInfo(root).absolutePath();
++        if(shinyFolder && (!r.shiny||r.egg))roots={QFileInfo(root).absolutePath()};
++        roots.removeDuplicates();
++        QStringList dirs=r.shiny&&!r.egg?QStringList{QStringLiteral("ani-shiny"),QStringLiteral("gen5ani-shiny"),QStringLiteral("gen5-shiny"),QStringLiteral("shiny")}:
++            QStringList{QStringLiteral("ani"),QStringLiteral("gen5ani"),QStringLiteral("gen5"),QString()};
++        QStringList found;
++        // Prefer accurate form/gender, then GIF; no silent shiny-to-normal substitution.
++        for(const auto&n:names)for(const auto&ext:{QStringLiteral(".gif"),QStringLiteral(".png")}){
++            for(const auto&base:roots)for(const auto&sub:dirs){
++                auto p=QDir(base).filePath((sub.isEmpty()?QString():sub+QStringLiteral("/"))+n+ext);
++                if(Candidate(p)&&!found.contains(p))found<<p;
++            }
++            if(r.shiny&&!r.egg){
++                const auto p=QDir(root).filePath(n+QStringLiteral("-shiny")+ext);if(Candidate(p)&&!found.contains(p))found<<p;
++                if(shinyFolder){const auto direct=QDir(root).filePath(n+ext);if(Candidate(direct)&&!found.contains(direct))found<<direct;}
++            }
++        }
++        cache.insert(key,found);return found;
++    }
++};
++}
+diff --git a/src/citra_qt/red_model_names.h b/src/citra_qt/red_model_names.h
+new file mode 100644
+index 0000000..81f4d1e
+--- /dev/null
++++ b/src/citra_qt/red_model_names.h
+@@ -0,0 +1,126 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Numerical identifier index derived from the MIT-licensed Pokemon Showdown
++// Pokedex (smogon/pokemon-showdown, data/pokedex.ts). Contains names only, no artwork.
++// Copyright (c) 2011-2026 Guangcong Luo and other contributors http://pokemonshowdown.com/
++// Permission is hereby granted, free of charge, to any person obtaining a copy of
++// this software and associated documentation files (the "Software"), to deal in
++// the Software without restriction, including without limitation the rights to
++// use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++// the Software, and to permit persons to whom the Software is furnished to do so,
++// subject to the following conditions:
++// The above copyright notice and this permission notice shall be included in all
++// copies or substantial portions of the Software.
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
++// FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
++// IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++#pragma once
++#include <array>
++#include <string_view>
++namespace RedNative {
++inline constexpr std::array<std::string_view,808> model_names = {
++    "", "bulbasaur", "ivysaur", "venusaur", "charmander", "charmeleon", "charizard", "squirtle",
++    "wartortle", "blastoise", "caterpie", "metapod", "butterfree", "weedle", "kakuna", "beedrill",
++    "pidgey", "pidgeotto", "pidgeot", "rattata", "raticate", "spearow", "fearow", "ekans",
++    "arbok", "pikachu", "raichu", "sandshrew", "sandslash", "nidoranf", "nidorina", "nidoqueen",
++    "nidoranm", "nidorino", "nidoking", "clefairy", "clefable", "vulpix", "ninetales", "jigglypuff",
++    "wigglytuff", "zubat", "golbat", "oddish", "gloom", "vileplume", "paras", "parasect",
++    "venonat", "venomoth", "diglett", "dugtrio", "meowth", "persian", "psyduck", "golduck",
++    "mankey", "primeape", "growlithe", "arcanine", "poliwag", "poliwhirl", "poliwrath", "abra",
++    "kadabra", "alakazam", "machop", "machoke", "machamp", "bellsprout", "weepinbell", "victreebel",
++    "tentacool", "tentacruel", "geodude", "graveler", "golem", "ponyta", "rapidash", "slowpoke",
++    "slowbro", "magnemite", "magneton", "farfetchd", "doduo", "dodrio", "seel", "dewgong",
++    "grimer", "muk", "shellder", "cloyster", "gastly", "haunter", "gengar", "onix",
++    "drowzee", "hypno", "krabby", "kingler", "voltorb", "electrode", "exeggcute", "exeggutor",
++    "cubone", "marowak", "hitmonlee", "hitmonchan", "lickitung", "koffing", "weezing", "rhyhorn",
++    "rhydon", "chansey", "tangela", "kangaskhan", "horsea", "seadra", "goldeen", "seaking",
++    "staryu", "starmie", "mrmime", "scyther", "jynx", "electabuzz", "magmar", "pinsir",
++    "tauros", "magikarp", "gyarados", "lapras", "ditto", "eevee", "vaporeon", "jolteon",
++    "flareon", "porygon", "omanyte", "omastar", "kabuto", "kabutops", "aerodactyl", "snorlax",
++    "articuno", "zapdos", "moltres", "dratini", "dragonair", "dragonite", "mewtwo", "mew",
++    "chikorita", "bayleef", "meganium", "cyndaquil", "quilava", "typhlosion", "totodile", "croconaw",
++    "feraligatr", "sentret", "furret", "hoothoot", "noctowl", "ledyba", "ledian", "spinarak",
++    "ariados", "crobat", "chinchou", "lanturn", "pichu", "cleffa", "igglybuff", "togepi",
++    "togetic", "natu", "xatu", "mareep", "flaaffy", "ampharos", "bellossom", "marill",
++    "azumarill", "sudowoodo", "politoed", "hoppip", "skiploom", "jumpluff", "aipom", "sunkern",
++    "sunflora", "yanma", "wooper", "quagsire", "espeon", "umbreon", "murkrow", "slowking",
++    "misdreavus", "unown", "wobbuffet", "girafarig", "pineco", "forretress", "dunsparce", "gligar",
++    "steelix", "snubbull", "granbull", "qwilfish", "scizor", "shuckle", "heracross", "sneasel",
++    "teddiursa", "ursaring", "slugma", "magcargo", "swinub", "piloswine", "corsola", "remoraid",
++    "octillery", "delibird", "mantine", "skarmory", "houndour", "houndoom", "kingdra", "phanpy",
++    "donphan", "porygon2", "stantler", "smeargle", "tyrogue", "hitmontop", "smoochum", "elekid",
++    "magby", "miltank", "blissey", "raikou", "entei", "suicune", "larvitar", "pupitar",
++    "tyranitar", "lugia", "hooh", "celebi", "treecko", "grovyle", "sceptile", "torchic",
++    "combusken", "blaziken", "mudkip", "marshtomp", "swampert", "poochyena", "mightyena", "zigzagoon",
++    "linoone", "wurmple", "silcoon", "beautifly", "cascoon", "dustox", "lotad", "lombre",
++    "ludicolo", "seedot", "nuzleaf", "shiftry", "taillow", "swellow", "wingull", "pelipper",
++    "ralts", "kirlia", "gardevoir", "surskit", "masquerain", "shroomish", "breloom", "slakoth",
++    "vigoroth", "slaking", "nincada", "ninjask", "shedinja", "whismur", "loudred", "exploud",
++    "makuhita", "hariyama", "azurill", "nosepass", "skitty", "delcatty", "sableye", "mawile",
++    "aron", "lairon", "aggron", "meditite", "medicham", "electrike", "manectric", "plusle",
++    "minun", "volbeat", "illumise", "roselia", "gulpin", "swalot", "carvanha", "sharpedo",
++    "wailmer", "wailord", "numel", "camerupt", "torkoal", "spoink", "grumpig", "spinda",
++    "trapinch", "vibrava", "flygon", "cacnea", "cacturne", "swablu", "altaria", "zangoose",
++    "seviper", "lunatone", "solrock", "barboach", "whiscash", "corphish", "crawdaunt", "baltoy",
++    "claydol", "lileep", "cradily", "anorith", "armaldo", "feebas", "milotic", "castform",
++    "kecleon", "shuppet", "banette", "duskull", "dusclops", "tropius", "chimecho", "absol",
++    "wynaut", "snorunt", "glalie", "spheal", "sealeo", "walrein", "clamperl", "huntail",
++    "gorebyss", "relicanth", "luvdisc", "bagon", "shelgon", "salamence", "beldum", "metang",
++    "metagross", "regirock", "regice", "registeel", "latias", "latios", "kyogre", "groudon",
++    "rayquaza", "jirachi", "deoxys", "turtwig", "grotle", "torterra", "chimchar", "monferno",
++    "infernape", "piplup", "prinplup", "empoleon", "starly", "staravia", "staraptor", "bidoof",
++    "bibarel", "kricketot", "kricketune", "shinx", "luxio", "luxray", "budew", "roserade",
++    "cranidos", "rampardos", "shieldon", "bastiodon", "burmy", "wormadam", "mothim", "combee",
++    "vespiquen", "pachirisu", "buizel", "floatzel", "cherubi", "cherrim", "shellos", "gastrodon",
++    "ambipom", "drifloon", "drifblim", "buneary", "lopunny", "mismagius", "honchkrow", "glameow",
++    "purugly", "chingling", "stunky", "skuntank", "bronzor", "bronzong", "bonsly", "mimejr",
++    "happiny", "chatot", "spiritomb", "gible", "gabite", "garchomp", "munchlax", "riolu",
++    "lucario", "hippopotas", "hippowdon", "skorupi", "drapion", "croagunk", "toxicroak", "carnivine",
++    "finneon", "lumineon", "mantyke", "snover", "abomasnow", "weavile", "magnezone", "lickilicky",
++    "rhyperior", "tangrowth", "electivire", "magmortar", "togekiss", "yanmega", "leafeon", "glaceon",
++    "gliscor", "mamoswine", "porygonz", "gallade", "probopass", "dusknoir", "froslass", "rotom",
++    "uxie", "mesprit", "azelf", "dialga", "palkia", "heatran", "regigigas", "giratina",
++    "cresselia", "phione", "manaphy", "darkrai", "shaymin", "arceus", "victini", "snivy",
++    "servine", "serperior", "tepig", "pignite", "emboar", "oshawott", "dewott", "samurott",
++    "patrat", "watchog", "lillipup", "herdier", "stoutland", "purrloin", "liepard", "pansage",
++    "simisage", "pansear", "simisear", "panpour", "simipour", "munna", "musharna", "pidove",
++    "tranquill", "unfezant", "blitzle", "zebstrika", "roggenrola", "boldore", "gigalith", "woobat",
++    "swoobat", "drilbur", "excadrill", "audino", "timburr", "gurdurr", "conkeldurr", "tympole",
++    "palpitoad", "seismitoad", "throh", "sawk", "sewaddle", "swadloon", "leavanny", "venipede",
++    "whirlipede", "scolipede", "cottonee", "whimsicott", "petilil", "lilligant", "basculin", "sandile",
++    "krokorok", "krookodile", "darumaka", "darmanitan", "maractus", "dwebble", "crustle", "scraggy",
++    "scrafty", "sigilyph", "yamask", "cofagrigus", "tirtouga", "carracosta", "archen", "archeops",
++    "trubbish", "garbodor", "zorua", "zoroark", "minccino", "cinccino", "gothita", "gothorita",
++    "gothitelle", "solosis", "duosion", "reuniclus", "ducklett", "swanna", "vanillite", "vanillish",
++    "vanilluxe", "deerling", "sawsbuck", "emolga", "karrablast", "escavalier", "foongus", "amoonguss",
++    "frillish", "jellicent", "alomomola", "joltik", "galvantula", "ferroseed", "ferrothorn", "klink",
++    "klang", "klinklang", "tynamo", "eelektrik", "eelektross", "elgyem", "beheeyem", "litwick",
++    "lampent", "chandelure", "axew", "fraxure", "haxorus", "cubchoo", "beartic", "cryogonal",
++    "shelmet", "accelgor", "stunfisk", "mienfoo", "mienshao", "druddigon", "golett", "golurk",
++    "pawniard", "bisharp", "bouffalant", "rufflet", "braviary", "vullaby", "mandibuzz", "heatmor",
++    "durant", "deino", "zweilous", "hydreigon", "larvesta", "volcarona", "cobalion", "terrakion",
++    "virizion", "tornadus", "thundurus", "reshiram", "zekrom", "landorus", "kyurem", "keldeo",
++    "meloetta", "genesect", "chespin", "quilladin", "chesnaught", "fennekin", "braixen", "delphox",
++    "froakie", "frogadier", "greninja", "bunnelby", "diggersby", "fletchling", "fletchinder", "talonflame",
++    "scatterbug", "spewpa", "vivillon", "litleo", "pyroar", "flabebe", "floette", "florges",
++    "skiddo", "gogoat", "pancham", "pangoro", "furfrou", "espurr", "meowstic", "honedge",
++    "doublade", "aegislash", "spritzee", "aromatisse", "swirlix", "slurpuff", "inkay", "malamar",
++    "binacle", "barbaracle", "skrelp", "dragalge", "clauncher", "clawitzer", "helioptile", "heliolisk",
++    "tyrunt", "tyrantrum", "amaura", "aurorus", "sylveon", "hawlucha", "dedenne", "carbink",
++    "goomy", "sliggoo", "goodra", "klefki", "phantump", "trevenant", "pumpkaboo", "gourgeist",
++    "bergmite", "avalugg", "noibat", "noivern", "xerneas", "yveltal", "zygarde", "diancie",
++    "hoopa", "volcanion", "rowlet", "dartrix", "decidueye", "litten", "torracat", "incineroar",
++    "popplio", "brionne", "primarina", "pikipek", "trumbeak", "toucannon", "yungoos", "gumshoos",
++    "grubbin", "charjabug", "vikavolt", "crabrawler", "crabominable", "oricorio", "cutiefly", "ribombee",
++    "rockruff", "lycanroc", "wishiwashi", "mareanie", "toxapex", "mudbray", "mudsdale", "dewpider",
++    "araquanid", "fomantis", "lurantis", "morelull", "shiinotic", "salandit", "salazzle", "stufful",
++    "bewear", "bounsweet", "steenee", "tsareena", "comfey", "oranguru", "passimian", "wimpod",
++    "golisopod", "sandygast", "palossand", "pyukumuku", "typenull", "silvally", "minior", "komala",
++    "turtonator", "togedemaru", "mimikyu", "bruxish", "drampa", "dhelmise", "jangmoo", "hakamoo",
++    "kommoo", "tapukoko", "tapulele", "tapubulu", "tapufini", "cosmog", "cosmoem", "solgaleo",
++    "lunala", "nihilego", "buzzwole", "pheromosa", "xurkitree", "celesteela", "kartana", "guzzlord",
++    "necrozma", "magearna", "marshadow", "poipole", "naganadel", "stakataka", "blacephalon", "zeraora",
++};
++}
+diff --git a/src/citra_qt/red_model_test.cpp b/src/citra_qt/red_model_test.cpp
+new file mode 100644
+index 0000000..5918732
+--- /dev/null
++++ b/src/citra_qt/red_model_test.cpp
+@@ -0,0 +1,49 @@
++// Original tiny moving-square GIF is a test fixture, not game artwork.
++#include "citra_qt/red_model_library.h"
++#include <QApplication>
++#include <QEventLoop>
++#include <QMovie>
++#include <QTemporaryDir>
++#include <QTimer>
++#include <QSet>
++#include <cassert>
++#include <iostream>
++using namespace RedNative;
++static QByteArray fixture(){return QByteArray::fromBase64("R0lGODlhDAAIAIEAAAAAAPCCKAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQJCgAAACwAAAAADAAIAAAIGwABCBxIsKBBggESBjgIQOHCgw4ZRmRIseLAgAAh+QQJCgAAACwEAAIABAAEAIEAAADwgigAAAAAAAAICQADCBxIsGCAgAA7");}
++static void write(const QString& path,QByteArray bytes=fixture()){QDir().mkpath(QFileInfo(path).absolutePath());QFile f(path);assert(f.open(QIODevice::WriteOnly));assert(f.write(bytes)==bytes.size());}
++int main(int argc,char** argv){
++ QApplication app(argc,argv);QSet<QString> unique;
++ for(int id=1;id<=807;id++){auto name=BaseModel(id);assert(!name.isEmpty()&&!unique.contains(name));unique.insert(name);}
++ assert(BaseModel(29)==QStringLiteral("nidoranf")&&BaseModel(32)==QStringLiteral("nidoranm")&&BaseModel(669)==QStringLiteral("flabebe"));
++ assert(Forms(6,1,6).front()==QStringLiteral("charizard-megax"));
++ assert(Forms(25,1,6).front()==QStringLiteral("pikachu-rockstar")&&Forms(25,1,7).front()==QStringLiteral("pikachu-original"));
++ assert(Forms(666,0,6).front()==QStringLiteral("vivillon-icysnow")&&Forms(666,6,6).front()==QStringLiteral("vivillon"));
++ assert(Forms(716,0,6).front()==QStringLiteral("xerneas-neutral"));
++ assert(Forms(20,2,7).front()==QStringLiteral("raticate-alola"));
++ assert(Forms(800,2,7).front()==QStringLiteral("necrozma-dawnwings"));
++ std::cout<<"OK all 807 distinct base identifiers and representative form mappings\n";
++ QTemporaryDir d;assert(d.isValid()); auto root=d.path();auto ani=root+QStringLiteral("/sprites/ani/");
++ write(ani+QStringLiteral("charizard.gif"));write(ani+QStringLiteral("charizard-megax.gif"));
++ write(ani+QStringLiteral("pikachu-f.gif"));write(ani+QStringLiteral("pikachu.gif"));
++ write(root+QStringLiteral("/sprites/ani-shiny/pikachu-f.gif"));
++ write(ani+QStringLiteral("egg.gif"));write(root+QStringLiteral("/678-1.gif"));
++ write(ani+QStringLiteral("bulbasaur.gif"),QByteArray("not an image"));
++ ModelLibrary lib(root);
++ assert(lib.Resolve({6,1,6})[0].endsWith(QStringLiteral("charizard-megax.gif")));
++ assert(lib.Resolve({6,2,6}).isEmpty()); // no wrong base art
++ assert(lib.Resolve({25,0,6,1,true,false})[0].contains(QStringLiteral("ani-shiny")));
++ assert(lib.Resolve({25,0,6,1,false,false})[0].endsWith(QStringLiteral("pikachu-f.gif")));
++ assert(lib.Resolve({25,0,6,2,false,true})[0].endsWith(QStringLiteral("egg.gif")));
++ assert(lib.Resolve({678,1,6})[0].endsWith(QStringLiteral("678-1.gif")));
++ assert(lib.Resolve({1,0,6}).isEmpty());
++ assert(lib.Resolve({6,0,6,2,true,false}).isEmpty()); // no wrong shiny
++ ModelLibrary direct(ani);assert(!direct.Resolve({6,1,6}).isEmpty()&&!direct.Resolve({25,0,6,1,true,false}).isEmpty());
++ ModelLibrary shinyDirect(root+QStringLiteral("/sprites/ani-shiny"));assert(shinyDirect.Resolve({25,0,6,1,false,false})[0].contains(QStringLiteral("/ani/")));
++ auto old=lib.Resolve({4,0,6});assert(old.isEmpty());write(ani+QStringLiteral("charmander.gif"));
++ assert(lib.Resolve({4,0,6}).isEmpty());lib.Reset(root);assert(!lib.Resolve({4,0,6}).isEmpty());
++ std::cout<<"OK local Showdown directory discovery, gender/shiny/egg lookup, missing-form rejection, validated cache\n";
++ QMovie m(lib.Resolve({6,1,6})[0]);assert(m.isValid());m.setCacheMode(QMovie::CacheNone);
++ const auto aspect=QImageReader(m.fileName()).size().scaled(44,44,Qt::KeepAspectRatio);assert(aspect.width()==44&&aspect.height()<44);m.setScaledSize(aspect);
++ int frames=0;QObject::connect(&m,&QMovie::frameChanged,[&](int){++frames;});m.start();QEventLoop loop;QTimer::singleShot(400,&loop,&QEventLoop::quit);loop.exec();assert(frames>=2);m.setPaused(true);assert(m.state()==QMovie::Paused);auto paused=frames;QTimer::singleShot(220,&loop,&QEventLoop::quit);loop.exec();assert(frames==paused);m.setPaused(false);QTimer::singleShot(220,&loop,&QEventLoop::quit);loop.exec();assert(frames>paused);
++ std::cout<<"OK real two-frame Qt GIF animation, aspect ratio, pause/resume without frame decode\n";
++}
+diff --git a/src/citra_qt/red_native_labels.h b/src/citra_qt/red_native_labels.h
+new file mode 100644
+index 0000000..beb88dc
 --- /dev/null
 +++ b/src/citra_qt/red_native_labels.h
 @@ -0,0 +1,3606 @@
@@ -4865,12 +5835,15 @@
 +Túnel del Volcán
 +)REDLABEL";
 +}
+diff --git a/src/citra_qt/red_native_session.h b/src/citra_qt/red_native_session.h
+new file mode 100644
+index 0000000..41e582c
 --- /dev/null
 +++ b/src/citra_qt/red_native_session.h
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,50 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
-+#include "common/red_native_data.h"
++#include "common/red_tracking.h"
 +#include "core/core.h"
 +#include "core/hle/kernel/kernel.h"
 +#include "core/hle/kernel/process.h"
@@ -4884,9 +5857,9 @@
 +namespace RedNative {
 +// Session ownership: GUI creates and destroys after joining EmuThread. Only the
 +// emulation thread reads guest RAM. The GUI sees a small copied snapshot.
-+struct LiveSession{
-+ U64 title;Game game;Catalog catalog;std::mutex gate;Snapshot latest;
-+ std::chrono::steady_clock::time_point last{};int proposed=-1,stable=0;
++struct LiveSession : Tracker {
++ U64 title;Game game;Catalog catalog;
++ std::chrono::steady_clock::time_point last{};
 + explicit LiveSession(U64 id):title(id),game(Identify(id)){}
 + void ReadCatalog(Core::System&system){
 +  std::shared_ptr<FileSys::RomFSReader> fs;
@@ -4912,128 +5885,274 @@
 +   };
 +   snap=ReadLive(game,reader,catalog.zones.size());
 +  }
-+  // Wait for two consecutive samples of the new route. Don't publish stale
-+  // encounters in a transition, on the title screen, or when addresses disagree.
-+  if(snap.zone!=proposed){proposed=snap.zone;stable=1;}else if(stable<2)stable++;
-+  if(stable<2)snap.zone=-1;
-+  std::lock_guard lock(gate);latest=std::move(snap);
++  Publish(std::move(snap),catalog);
 + }
-+ Snapshot Copy(){std::lock_guard lock(gate);return latest;}
 +};
 +inline std::atomic<std::shared_ptr<LiveSession>> live_session{};
 +inline void PollNative(Core::System&system){if(auto session=live_session.load())session->Tick(system);}
 +}
+diff --git a/src/citra_qt/red_native_widget.h b/src/citra_qt/red_native_widget.h
+new file mode 100644
+index 0000000..d048ddb
 --- /dev/null
 +++ b/src/citra_qt/red_native_widget.h
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,7 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "citra_qt/red_native_session.h"
-+#include "citra_qt/red_native_labels.h"
-+#include "common/settings.h"
-+#include <QApplication>
-+#include <QCoreApplication>
-+#include <QDir>
-+#include <QFileInfo>
-+#include <QFileDialog>
-+#include <QFrame>
++#include "citra_qt/red_web.h"
++namespace RedNative {
++using NativePanel = WebPanel<LiveSession>;
++}
+diff --git a/src/citra_qt/red_toolbar.h b/src/citra_qt/red_toolbar.h
+new file mode 100644
+index 0000000..0a0be03
+--- /dev/null
++++ b/src/citra_qt/red_toolbar.h
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include "citra_qt/red_ui_controls.h"
 +#include <QHBoxLayout>
 +#include <QLabel>
-+#include <QMovie>
-+#include <QProgressBar>
-+#include <QPushButton>
-+#include <QScrollArea>
-+#include <QStandardPaths>
-+#include <QTimer>
-+#include <QToolTip>
++#include <QMenu>
++#include <QSlider>
++#include <QSignalBlocker>
 +#include <QVBoxLayout>
-+#include <QSettings>
-+#include <QMouseEvent>
-+#include <QRegularExpression>
-+#include <QPixmap>
-+#include <QVariant>
 +
 +namespace RedNative {
-+inline QString Txt(const char*s){return QString::fromUtf8(s);}
-+inline QString Number(int n){return QString::number(n);}
-+struct Labels{
-+ QStringList species=Txt(RedNative::species).split(QChar(u'\n')),moves=Txt(RedNative::moves).split(QChar(u'\n')),abilities=Txt(RedNative::abilities).split(QChar(u'\n')),items=Txt(RedNative::items).split(QChar(u'\n')),loc6=Txt(locations6).split(QChar(u'\n')),loc7=Txt(locations7).split(QChar(u'\n'));
-+ static QString Name(const QStringList& list,int id){return id>=0&&id<list.size()&&!list[id].isEmpty()?list[id]:QStringLiteral("#")+Number(id);}
-+};
-+inline const Labels labels{};
-+inline QString ModelDir(){
-+ QSettings s(QStringLiteral("PokemonRED"),QStringLiteral("Motor"));auto p=s.value(QStringLiteral("models")).toString();if(!p.isEmpty())return p;
-+ #ifdef _WIN32
-+ auto app=QString::fromLocal8Bit(qgetenv("LOCALAPPDATA"));if(!app.isEmpty())return app+QStringLiteral("/PokemonRED/Perfil05/Modelos");
-+ #endif
-+ return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)+QStringLiteral("/PokemonRED/Modelos");
-+}
-+class Sprite:public QLabel{
-+ QMovie* movie=nullptr;int last=-1,lastForm=-1;QString oldDir;
-+public:
-+ void UpdateAnimation(){if(movie)movie->setPaused(!isVisible()||visibleRegion().isEmpty());}
-+ explicit Sprite(QWidget*p):QLabel(p){setFixedSize(44,44);setAlignment(Qt::AlignCenter);}
-+ void Load(int id,int form,const QString&dir){if(last==id&&lastForm==form&&dir==oldDir)return;last=id;lastForm=form;oldDir=dir;if(movie){movie->stop();setMovie(nullptr);delete movie;movie=nullptr;}clear();if(id<=0)return;
-+  QString name=Labels::Name(labels.species,id).toLower().remove(QRegularExpression(QStringLiteral("[^a-z0-9]")));QStringList names;
-+  if(form>0)names<<Number(id)+QStringLiteral("-")+Number(form);names<<Number(id)<<name;
-+  for(const auto&n:names)for(const auto&sub:{QString(),QStringLiteral("ani/"),QStringLiteral("sprites/ani/")})for(const auto&ext:{QStringLiteral(".gif"),QStringLiteral(".png")}){
-+   QString path=QDir(dir).filePath(sub+n+ext);if(!QFileInfo::exists(path))continue;if(ext==QStringLiteral(".gif")){auto*m=new QMovie(path,QByteArray(),this);if(!m->isValid()){delete m;continue;}movie=m;movie->setScaledSize(size());movie->setCacheMode(QMovie::CacheNone);setMovie(movie);movie->start();return;}
-+   QPixmap pix(path);if(!pix.isNull()){setPixmap(pix.scaled(size(),Qt::KeepAspectRatio,Qt::SmoothTransformation));return;}
-+  }setText(QStringLiteral("#")+Number(id));setStyleSheet(QStringLiteral("color:#94a3b8;font-size:11px;"));
-+ }
-+};
-+class PartyCard:public QFrame{
-+ Sprite* sprite;QLabel* name;QLabel* level;QProgressBar* hp;QTimer timer;std::optional<pk::Mon> value;
-+ QString Detail()const{
-+  if(!value)return{};const auto&m=*value;QString s=QStringLiteral("<div style='min-width:250px'><b style='font-size:17px'>")+Labels::Name(labels.species,m.species).toHtmlEscaped()+QStringLiteral("</b><br>")+Txt("Nivel ")+Number(m.level)+Txt(" · PS ")+Number(m.hp)+QStringLiteral("/")+Number(m.maxhp)+QStringLiteral("<hr>");
-+  s+=Txt("<b>Habilidad:</b> ")+Labels::Name(labels.abilities,m.ability).toHtmlEscaped()+QStringLiteral("<br>")+Txt("<b>Objeto:</b> ")+Labels::Name(labels.items,m.item).toHtmlEscaped()+QStringLiteral("<hr>")+Txt("<b>Estadísticas</b><br>");
-+  static constexpr const char* stat[]={"Ataque","Defensa","Velocidad","At. Esp.","Def. Esp."};
-+  for(int i=0;i<5;i++)s+=Txt(stat[i])+QStringLiteral(": ")+Number(m.stats[i])+QStringLiteral(" &nbsp; ");
-+  s+=Txt("<hr><b>Movimientos</b><br>");for(int i=0;i<4;i++)if(m.moves[i])s+=Labels::Name(labels.moves,m.moves[i]).toHtmlEscaped()+QStringLiteral(" · ")+Number(m.pp[i])+Txt(" PP<br>");return s+QStringLiteral("</div>");
-+ }
-+public:
-+ explicit PartyCard(QWidget*p):QFrame(p){
-+  setObjectName(QStringLiteral("redCard"));auto* h=new QHBoxLayout(this);h->setContentsMargins(5,4,5,4);h->setSpacing(5);sprite=new Sprite(this);h->addWidget(sprite);auto*v=new QVBoxLayout;v->setSpacing(1);name=new QLabel(Txt("—"),this);name->setStyleSheet(QStringLiteral("font-weight:600;font-size:12px;"));level=new QLabel(this);hp=new QProgressBar(this);hp->setTextVisible(false);hp->setFixedHeight(5);v->addWidget(name);v->addWidget(level);v->addWidget(hp);h->addLayout(v,1);hp->hide();timer.setSingleShot(true);timer.setInterval(1000);
-+  connect(&timer,&QTimer::timeout,this,[this]{if(value&&underMouse())QToolTip::showText(mapToGlobal(QPoint(-15,height()/2)),Detail(),this,rect(),10000);});
-+ }
-+ void Set(std::optional<pk::Mon> m,const QString&dir){value=std::move(m);if(!value){name->setText(Txt("—"));level->clear();hp->hide();sprite->Load(0,0,dir);return;}
-+  auto&v=*value;sprite->Load(v.species,v.form,dir);name->setText(v.egg?Txt("Huevo"):Labels::Name(labels.species,v.species));level->setText(Txt("Nv. ")+Number(v.level)+Txt("  ·  ")+Number(v.hp)+QStringLiteral("/")+Number(v.maxhp));hp->setRange(0,std::max(1,v.maxhp));hp->setValue(v.hp);hp->show();
-+ }
-+protected:
-+ void enterEvent(QEnterEvent*e)override{QFrame::enterEvent(e);timer.start();}
-+ void leaveEvent(QEvent*e)override{timer.stop();QToolTip::hideText();QFrame::leaveEvent(e);}
-+};
-+class NativePanel:public QWidget{
-+ QHBoxLayout* main;QVBoxLayout* right;QHBoxLayout* columns;QVBoxLayout* encounterList;QLabel* source;QLabel* location;QLabel* empty;std::array<PartyCard*,6> cards{};QTimer timer;std::vector<Sprite*> encounterSprites;std::shared_ptr<LiveSession> session;QString modelDir=ModelDir();int prevZone=-2;std::vector<pk::Mon> prior;
-+public:
-+ explicit NativePanel(QWidget*parent,std::shared_ptr<LiveSession>s):QWidget(parent),session(std::move(s)){
-+  setObjectName(QStringLiteral("redNativePanel"));setStyleSheet(QStringLiteral("#redNativePanel{background:#101520;color:#e7eefc;} #redNativePanel QLabel{color:#e7eefc;} QFrame#redCard{background:#222b3a;border:1px solid #354359;border-radius:7px;} #redNativePanel QProgressBar{border:0;background:#435066;border-radius:2px;} #redNativePanel QProgressBar::chunk{background:#42c99a;border-radius:2px;} #redNativePanel QScrollArea{border:0;background:#192132;} #redNativePanel QToolTip{background:#202c3f;color:white;}"));
-+  main=new QHBoxLayout(this);main->setContentsMargins(8,8,8,8);main->setSpacing(8);right=new QVBoxLayout;right->setSpacing(8);columns=new QHBoxLayout;columns->setSpacing(6);
-+  auto* partyWidget=new QWidget(this);auto* team=new QVBoxLayout(partyWidget);team->setContentsMargins(0,0,0,0);team->setSpacing(5);auto* title=new QLabel(Txt("Equipo"),partyWidget);title->setStyleSheet(QStringLiteral("font-size:15px;font-weight:700;"));team->addWidget(title);for(auto&card:cards){card=new PartyCard(partyWidget);team->addWidget(card);}source=new QLabel(Txt("Esperando equipo…"),partyWidget);source->setWordWrap(true);source->setStyleSheet(QStringLiteral("font-size:10px;color:#9caec6;"));team->addWidget(source);team->addStretch();
-+  auto* encounterWidget=new QWidget(this);auto* el=new QVBoxLayout(encounterWidget);el->setContentsMargins(0,0,0,0);el->setSpacing(4);auto* et=new QLabel(Txt("Encuentros"),encounterWidget);et->setStyleSheet(QStringLiteral("font-size:15px;font-weight:700;"));el->addWidget(et);location=new QLabel(Txt("Ubicación automática"),encounterWidget);location->setWordWrap(true);location->setStyleSheet(QStringLiteral("color:#81cfff;font-weight:600;"));el->addWidget(location);
-+  auto* scroll=new QScrollArea(encounterWidget);scroll->setWidgetResizable(true);scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);auto* list=new QWidget(scroll);encounterList=new QVBoxLayout(list);encounterList->setContentsMargins(3,3,3,3);encounterList->setSpacing(4);empty=new QLabel(Txt("Esperando datos de la ROM…"),list);empty->setWordWrap(true);encounterList->addWidget(empty);encounterList->addStretch();scroll->setWidget(list);el->addWidget(scroll,1);
-+  columns->addWidget(partyWidget,1);columns->addWidget(encounterWidget,1);auto* tools=new QHBoxLayout;auto* model=new QPushButton(Txt("Modelos…"),this);tools->addWidget(model);tools->addStretch();connect(model,&QPushButton::clicked,this,[this]{auto chosen=QFileDialog::getExistingDirectory(this,Txt("Carpeta local de modelos GIF o PNG"),modelDir);if(chosen.isEmpty())return;modelDir=chosen;QSettings(QStringLiteral("PokemonRED"),QStringLiteral("Motor")).setValue(QStringLiteral("models"),chosen);prevZone=-2;prior.clear();Refresh();});
-+  right->addLayout(tools);right->addLayout(columns,1);main->addLayout(right,31);timer.setInterval(250);connect(&timer,&QTimer::timeout,this,[this]{Refresh();});
-+ }
-+ void Attach(QWidget* primary,QWidget* secondary){primary->setParent(this);secondary->setParent(this);main->insertWidget(0,primary,69);right->addWidget(secondary,0);primary->setFocusPolicy(Qt::StrongFocus);secondary->setFocusPolicy(Qt::StrongFocus);primary->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Ignored);secondary->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);primary->hide();secondary->hide();}
-+ void Begin(){show();timer.start();Refresh();}
-+ void End(){timer.stop();hide();QToolTip::hideText();}
-+ void Detach(QWidget* primary,QWidget* secondary){timer.stop();primary->hide();secondary->hide();main->removeWidget(primary);right->removeWidget(secondary);primary->setParent(nullptr);secondary->setParent(nullptr);}
-+ void Refresh(){
-+  for(auto* sprite: encounterSprites)if(sprite)sprite->UpdateAnimation();
-+  auto snap=session->Copy();if(!snap.valid){source->setText(snap.ambiguous?Txt("Lectura ambigua"):Txt("Esperando equipo compatible"));if(!prior.empty()){for(auto*c:cards)c->Set({},modelDir);prior.clear();}}else{
-+   source->setText(Txt("Memoria nativa · solo lectura"));if(!pk::sameTeam(prior,snap.party)||prior.empty()||!std::equal(prior.begin(),prior.end(),snap.party.begin(),snap.party.end(),[](const auto&a,const auto&b){return a.pp==b.pp&&a.stats==b.stats&&a.maxhp==b.maxhp&&a.form==b.form; })){for(size_t i=0;i<cards.size();i++)cards[i]->Set(i<snap.party.size()?std::optional<pk::Mon>(snap.party[i]):std::nullopt,modelDir);prior=snap.party;}
-+  }
-+  if(prevZone==snap.zone)return;prevZone=snap.zone;encounterSprites.clear();while(encounterList->count()){auto* item=encounterList->takeAt(0);if(auto*w=item->widget())delete w;delete item;}auto msg=[&](QString t){auto*l=new QLabel(t,this);l->setWordWrap(true);encounterList->addWidget(l);};
-+  if(!session->catalog.ready){location->setText(Txt("Sin tabla de zonas"));msg(Txt("No se pudo leer el RomFS."));}
-+  else if(snap.zone<0){location->setText(Txt("Detectando ubicación…"));msg(Txt("Los encuentros se actualizan al cambiar de mapa."));}
-+  else{auto z=session->catalog.zones[snap.zone];location->setText(Labels::Name(session->game.gen==6?labels.loc6:labels.loc7,z.place));auto rows=session->catalog.ForZone(snap.zone);if(!rows)msg(Txt("Zona sin tabla disponible"));else if(rows->empty())msg(Txt("Sin encuentros salvajes de esta tabla"));else for(auto&e:*rows){auto* row=new QWidget(this);auto* h=new QHBoxLayout(row);h->setContentsMargins(2,1,2,1);h->setSpacing(4);auto* icon=new Sprite(row);icon->setFixedSize(32,32);icon->Load(e.species,e.form,modelDir);encounterSprites.push_back(icon);h->addWidget(icon);auto* l=new QLabel(Labels::Name(labels.species,e.species)+QStringLiteral("\n")+Txt(e.method.c_str())+Txt(" · Nv. ")+Number(e.lo)+(e.hi!=e.lo?QStringLiteral("–")+Number(e.hi):QString()),row);l->setWordWrap(true);l->setStyleSheet(QStringLiteral("font-size:10px;"));h->addWidget(l,1);encounterList->addWidget(row);}}
-+  encounterList->addStretch();
-+ }
-+protected:
-+ void resizeEvent(QResizeEvent* e)override{QWidget::resizeEvent(e);if(auto* bottom=right->itemAt(right->count()-1)->widget()){int w=int(width()*.31)-12;bottom->setFixedHeight(std::max(100,std::min(int(height()*.43),int(w*.75))));}}
++struct Toolbar : QWidget {
++    QPushButton *load, *save, *swap, *mute, *speed, *fullscreen;
++    QSlider* volume;
++    QLabel* percent; QLabel* regionLabel;
++
++    explicit Toolbar(QWidget* parent, const QString& region) : QWidget(parent) {
++        setObjectName(QStringLiteral("trainerBar"));
++        setStyleSheet(QStringLiteral(
++            "#trainerBar {background:#101520;} #trainerBar QLabel {color:#edf3ff;font-weight:600;}"
++            "#trainerBar QPushButton {background:#222c3d;border:1px solid #37445b;"
++            "border-radius:8px;padding:0 10px;color:#edf3ff;font-weight:600;}"
++            "#trainerBar QPushButton:hover {background:#354560;}"
++            "#trainerBar QPushButton:pressed {background:#94334a;}"
++            "#trainerBar QPushButton::menu-indicator {width:0px;}"
++            "#trainerBar QSlider::groove:horizontal {height:5px;background:#37445b;}"
++            "#trainerBar QSlider::sub-page:horizontal {background:#ff5061;}"
++            "#trainerBar QSlider::handle:horizontal {background:white;width:12px;margin:-4px 0;border-radius:6px;}"));
++        auto* row = new QHBoxLayout(this);
++        row->setContentsMargins(10,4,10,4);
++        auto* logo = new QLabel(this);
++        logo->setPixmap(BrandIcon().pixmap(36,36));
++        row->addWidget(logo);
++        row->addWidget(new QLabel(QStringLiteral("POKÉMON RED"),this));
++        row->addSpacing(12);
++        load = ControlButton(this,QStringLiteral("Cargar"),UiIcon::Load,"load");
++        save = ControlButton(this,QStringLiteral("Guardar"),UiIcon::Save,"save");
++        swap = ControlButton(this,{},UiIcon::Swap,"swap",QStringLiteral("Intercambiar pantallas"));
++        mute = ControlButton(this,{},UiIcon::Audio,"mute",QStringLiteral("Silenciar o activar audio"));
++        for(auto* b : {load,save,swap,mute}) row->addWidget(b);
++        volume = new QSlider(Qt::Horizontal,this);
++        volume->setRange(0,100);
++        volume->setMaximumWidth(150);
++        volume->setMinimumWidth(64);
++        volume->setAccessibleName(QStringLiteral("Volumen"));
++        row->addWidget(volume,1);
++        percent = new QLabel(this);
++        percent->setMinimumWidth(46);
++        row->addWidget(percent);
++        speed = new QPushButton(this);
++        speed->setFixedSize(75,34);
++        speed->setFocusPolicy(Qt::NoFocus);
++        row->addWidget(speed);
++        row->addStretch();
++        regionLabel = new QLabel(region,this);row->addWidget(regionLabel);
++        fullscreen = ControlButton(this,{},UiIcon::Fullscreen,"full",QStringLiteral("Pantalla completa"));
++        row->addWidget(fullscreen);
++    }
++    static int Next(int value,bool online) {
++        if(!online) for(int rate : {100,150,200,300,400}) if(rate>value) return rate;
++        return 100;
++    }
++    void Sync(int level,bool silent,int rate) {
++        const QSignalBlocker block(volume);
++        if(!volume->isSliderDown()) volume->setValue(level);
++        percent->setText(QString::number(volume->value())+QStringLiteral("%"));
++        mute->setIcon(ControlIcon(silent?UiIcon::Muted:UiIcon::Audio));
++        speed->setText(rate ? QStringLiteral("×%1").arg(rate/100.0,0,'g',3) : QStringLiteral("∞"));
++    }
 +};
 +}
+diff --git a/src/citra_qt/red_ui_controls.h b/src/citra_qt/red_ui_controls.h
+new file mode 100644
+index 0000000..608eb0c
+--- /dev/null
++++ b/src/citra_qt/red_ui_controls.h
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <QCoreApplication>
++#include <QIcon>
++#include <QPainter>
++#include <QPainterPath>
++#include <QPixmap>
++#include <QPushButton>
++#include <QByteArray>
++#include <QColor>
++
++namespace RedNative {
++enum class UiIcon { Load, Save, Swap, Audio, Muted, Fullscreen, Team, Map, Back };
++inline QIcon BrandIcon(){
++    QPixmap pix(QCoreApplication::applicationDirPath()+QStringLiteral("/RED_logo.png"));
++    return QIcon(pix);
++}
++inline QIcon ControlIcon(UiIcon type,QColor color=QColor(230,235,243)){
++    QPixmap pix(32,32);pix.fill(Qt::transparent);QPainter p(&pix);p.setRenderHint(QPainter::Antialiasing);
++    p.scale(32.0/24.0,32.0/24.0);p.setPen(QPen(color,1.65,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p.setBrush(Qt::NoBrush);
++    auto line=[&](qreal x,qreal y,qreal x2,qreal y2){p.drawLine(QPointF(x,y),QPointF(x2,y2));};
++    QPainterPath path;
++    switch(type){
++    case UiIcon::Load:path.moveTo(3,18);path.lineTo(3,5);path.lineTo(10,5);path.lineTo(12,8);path.lineTo(20,8);path.lineTo(20,11);p.drawPath(path);path=QPainterPath();path.moveTo(3,19);path.lineTo(6,11);path.lineTo(22,11);path.lineTo(19,19);path.closeSubpath();p.drawPath(path);break;
++    case UiIcon::Save:path.moveTo(4,3);path.lineTo(17,3);path.lineTo(21,7);path.lineTo(21,21);path.lineTo(4,21);path.closeSubpath();p.drawPath(path);p.drawRect(QRectF(8,3,8,6));p.drawRect(QRectF(8,14,8,7));break;
++    case UiIcon::Swap:line(3,7,20,7);line(20,7,16,3);line(21,17,4,17);line(4,17,8,21);break;
++    case UiIcon::Audio:case UiIcon::Muted:path.moveTo(4,9);path.lineTo(8,9);path.lineTo(13,5);path.lineTo(13,19);path.lineTo(8,15);path.lineTo(4,15);path.closeSubpath();p.drawPath(path);if(type==UiIcon::Muted){line(16,9,21,15);line(21,9,16,15);}else{p.drawArc(QRectF(11,7,9,10),-65*16,130*16);p.drawArc(QRectF(10,3,15,18),-65*16,130*16);}break;
++    case UiIcon::Fullscreen:line(3,9,3,3);line(3,3,9,3);line(15,3,21,3);line(21,3,21,9);line(21,15,21,21);line(21,21,15,21);line(9,21,3,21);line(3,21,3,15);break;
++    case UiIcon::Team:p.drawEllipse(QRectF(3,3,18,18));line(3,12,9,12);line(15,12,21,12);p.drawEllipse(QRectF(9,9,6,6));break;
++    case UiIcon::Map:path.moveTo(3,5);path.lineTo(9,3);path.lineTo(15,6);path.lineTo(21,4);path.lineTo(21,19);path.lineTo(15,21);path.lineTo(9,18);path.lineTo(3,20);path.closeSubpath();p.drawPath(path);line(9,3,9,18);line(15,6,15,21);break;
++    case UiIcon::Back:line(20,12,4,12);line(4,12,10,6);line(4,12,10,18);break;
++    }
++    p.end();return QIcon(pix);
++}
++inline QPushButton* ControlButton(QWidget* parent,const QString& text,UiIcon icon,const char* id,const QString& tip={}){
++    auto* b=new QPushButton(ControlIcon(icon),text,parent);b->setObjectName(QString::fromLatin1(id));
++    b->setIconSize(QSize(16,16));b->setFocusPolicy(Qt::NoFocus);b->setToolTip(tip);b->setCursor(Qt::PointingHandCursor);b->setFixedHeight(34);return b;
++}
++}
+diff --git a/src/citra_qt/red_web.h b/src/citra_qt/red_web.h
+new file mode 100644
+index 0000000..e60b309
+--- /dev/null
++++ b/src/citra_qt/red_web.h
+@@ -0,0 +1,118 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include "citra_qt/red_game_panel.h"
++#include <QWebEngineView>
++#include <QWebEngineSettings>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QJsonArray>
++#include <QPointer>
++#include <QRegion>
++
++namespace RedNative {
++inline QJsonObject SerializeFrame(const LinkedFrame& frame, int gen) {
++    QJsonArray party, wild;
++    for (const auto& m : frame.party) {
++        QJsonArray moves, stats;
++        for(int j : {0,1,3,4,2}) stats.append(m.stats[j]);
++        for(int j=0;j<4;++j) if(m.moves[j])
++            moves.append(QJsonArray{Labels::Name(labels.moves,m.moves[j]),m.pp[j]});
++        party.append(QJsonArray{m.egg?Txt("Huevo"):Labels::Name(labels.species,m.species),
++            m.egg?0:m.species,m.level,m.hp,m.maxhp,Labels::Name(labels.abilities,m.ability),
++            m.item?Labels::Name(labels.items,m.item):Txt("—"),stats,moves,
++            QString::number(m.ec)+Txt("-")+QString::number(m.pid),m.form,m.shiny});
++    }
++    QString location=frame.catalog_ready?Txt("Detectando ubicación…"):Txt("Sin tabla de zonas");
++    if(frame.route) {
++        location=Labels::Name(gen==6?labels.loc6:labels.loc7,frame.route->place);
++        if(frame.route->rows) {
++            size_t i=0;
++            for(const auto& e:*frame.route->rows) {
++                wild.append(QJsonArray{Labels::Name(labels.species,e.species),e.species,
++                    e.lo,e.hi,Txt(e.method.c_str()),int(frame.team_slots.at(i++)),e.form});
++            }
++        }
++    }
++    return {{Txt("party"),party},{Txt("wild"),wild},{Txt("location"),location},
++        {Txt("valid"),frame.valid},{Txt("available"),bool(frame.route&&frame.route->rows)}};
++}
++template<class Session> class WebPanel final: public QWidget {
++    std::shared_ptr<Session> session;
++    QWebEngineView* view;
++    QWidget *primary=nullptr,*secondary=nullptr;
++    bool swapped=false,ready=false,busy=false;
++    QTimer timer;
++    QByteArray previous;
++    void poll() {
++        if(!ready||busy||!primary||!isVisible())return;
++        auto data=QJsonDocument(SerializeFrame(session->Copy(),session->game.gen)).toJson(QJsonDocument::Compact);
++        auto input=data==previous?QByteArrayLiteral("null"):data;
++        previous=data;
++        busy=true;
++        QPointer<WebPanel> self(this);
++        view->page()->runJavaScript(Txt("window.redSync && window.redSync(")+QString::fromUtf8(input)+
++            Txt(",")+QString::number(bar->volume->value())+Txt(")"),[self](const QVariant& v){
++            if(!self)return;
++            self->busy=false;
++            if(!v.isValid()){self->previous.clear();return;}
++            self->place(v.toMap());
++        });
++    }
++    void place(const QVariantMap& v) {
++        if(!primary||!isVisible())return;
++        if(v.value(Txt("toggle")).toBool())bar->mute->click();
++        bar->regionLabel->setText(v.value(Txt("region")).toString());
++        bool game=v.value(Txt("game")).toBool();
++        auto rect=[&](const char* key){
++            auto a=v.value(Txt(key)).toList();
++            if(a.size()!=4)return QRect();
++            return QRect(a[0].toInt(),a[1].toInt(),a[2].toInt(),a[3].toInt());
++        };
++        const auto sheet=rect("sheet");
++        auto position=[&](QWidget* w,QRect r){
++            if(!game||r.isEmpty()||!r.intersects(this->rect())){w->hide();return;}
++            if(w->geometry()!=r)w->setGeometry(r);
++            if(sheet.intersects(r)){
++                auto visible=QRegion(w->rect()).subtracted(QRegion(sheet.translated(-r.topLeft())));
++                if(visible.isEmpty()){w->hide();return;}
++                if(w->mask()!=visible)w->setMask(visible);
++            }else if(!w->mask().isEmpty())w->clearMask();
++            if(w->isHidden()){w->show();w->raise();}
++        };
++        position(swapped?secondary:primary,rect("top"));
++        position(swapped?primary:secondary,rect("bottom"));
++    }
++public:
++    Toolbar* bar;
++    WebPanel(QWidget* parent,std::shared_ptr<Session> s):QWidget(parent),session(std::move(s)){
++        auto* layout=new QVBoxLayout(this);
++        layout->setSpacing(0);layout->setContentsMargins(0,0,0,0);
++        bar=new Toolbar(this,session->game.family==Family::ORAS?Txt("Hoenn"):Txt("Kalos"));
++        layout->addWidget(bar);
++        view=new QWebEngineView(this);
++        layout->addWidget(view,1);
++        view->setContextMenuPolicy(Qt::NoContextMenu);
++        view->settings()->setAttribute(QWebEngineSettings::LocalContentCanAccessRemoteUrls,false);
++        view->settings()->setAttribute(QWebEngineSettings::LocalContentCanAccessFileUrls,false);
++        view->settings()->setAttribute(QWebEngineSettings::JavascriptCanOpenWindows,false);
++        connect(view,&QWebEngineView::loadFinished,this,[this](bool ok){
++            ready=ok;previous.clear();poll();
++        });
++        connect(bar->swap,&QPushButton::clicked,this,[this]{swapped=!swapped;poll();});
++        connect(&timer,&QTimer::timeout,this,[this]{poll();});
++        QUrl url=QUrl::fromLocalFile(QCoreApplication::applicationDirPath()+Txt("/RED_InGame_Temas.html"));
++        url.setFragment(session->game.family==Family::ORAS?Txt("2"):Txt("5"));
++        view->load(url);
++    }
++    void Attach(QWidget* p,QWidget* b){
++        primary=p;secondary=b;
++        for(auto* w:{p,b}){w->setParent(view);w->hide();}
++    }
++    void Begin(){show();timer.start(100);poll();}
++    void End(){timer.stop();hide();}
++    void Detach(QWidget* p,QWidget* b){
++        End();primary=secondary=nullptr;
++        for(auto* w:{p,b}){w->hide();w->clearMask();w->setParent(nullptr);}
++    }
++};
++}
+diff --git a/src/common/pokelink.h b/src/common/pokelink.h
+new file mode 100644
+index 0000000..cb4ac4f
 --- /dev/null
 +++ b/src/common/pokelink.h
 @@ -0,0 +1,113 @@
@@ -5150,6 +6269,9 @@
 +    return active ? utf8(active->root/"states")+"/" : fallback;
 +}
 +}
+diff --git a/src/common/pokelink_speed.h b/src/common/pokelink_speed.h
+new file mode 100644
+index 0000000..9e73c28
 --- /dev/null
 +++ b/src/common/pokelink_speed.h
 @@ -0,0 +1,17 @@
@@ -5170,9 +6292,12 @@
 +    }
 +};
 +}
+diff --git a/src/common/red_native_data.h b/src/common/red_native_data.h
+new file mode 100644
+index 0000000..bca3cd3
 --- /dev/null
 +++ b/src/common/red_native_data.h
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,149 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Pokemon RED: read-only Pokémon 3DS telemetry and encounter table parser.
 +// RAM layout facts: souldewapp/souldew shared/live/gen67.mjs and addresses.json (GPL-3.0).
@@ -5314,11 +6439,17 @@
 + }
 + std::optional<std::vector<Encounter>> ForZone(int zone)const{
 +  if(!ready||zone<0||size_t(zone)>=zones.size())return{};int a=zones[zone].area;if(a<0)return{};
-+  auto raw=wild.Get(game.gen==6?size_t(a):size_t(a)*11+9);if(raw.empty())return std::vector<Encounter>{};
++  const auto index=game.gen==6?size_t(a):size_t(a)*11+9;
++  if(!wild.valid || index>=wild.members.size())return {};
++  if(!wild.members[index].size)return std::vector<Encounter>{};
++  auto raw=wild.Get(index);if(raw.empty())return {};
 +  auto b=LZ11(std::move(raw));if(b.empty())return{};return game.gen==6?Encounters6(b,game.family):Encounters7(b);
 + }
 +};
 +}
+diff --git a/src/common/red_pk67.h b/src/common/red_pk67.h
+new file mode 100644
+index 0000000..7ac2ef8
 --- /dev/null
 +++ b/src/common/red_pk67.h
 @@ -0,0 +1,38 @@
@@ -5346,9 +6477,9 @@
 + if(encrypted){uint32_t e=u32(src);crypt(d.data()+8,STORED-8,e);crypt(d.data()+STORED,SLOT-STORED,e);std::array<uint8_t,224> t{};memcpy(t.data(),d.data()+8,t.size());auto perm=permutation((e>>13)&31);for(size_t i=0;i<4;i++)memcpy(d.data()+8+i*BLOCK,t.data()+perm[i]*BLOCK,BLOCK);}
 + return sum(d.data())==u16(src+6);
 +}
-+struct Mon {uint32_t ec=0,ot=0,pid=0;int species=0,form=0,level=0,hp=0,maxhp=0,item=0,ability=0;std::array<int,5> stats{};std::array<int,4> moves{},pp{};std::u16string nickname;bool egg=false;};
++struct Mon {uint32_t ec=0,ot=0,pid=0;int species=0,form=0,level=0,hp=0,maxhp=0,item=0,ability=0;std::array<int,5> stats{};std::array<int,4> moves{},pp{};std::u16string nickname;bool egg=false;int gender=2;bool shiny=false;};
 +inline bool sane(const std::array<uint8_t,SLOT>&d,Mon&m){
-+ const uint8_t*x=d.data();m.ec=u32(x);m.species=u16(x+8);m.item=u16(x+10);m.ot=u32(x+12);m.ability=x[20];m.pid=u32(x+24);m.form=x[29]>>3;m.egg=(u32(x+0x74)&0x40000000)!=0;
++ const uint8_t*x=d.data();m.ec=u32(x);m.species=u16(x+8);m.item=u16(x+10);m.ot=u32(x+12);m.ability=x[20];m.pid=u32(x+24);m.form=x[29]>>3;m.gender=(x[29]>>1)&3;m.shiny=((m.ot&0xffff)^(m.ot>>16)^(m.pid&0xffff)^(m.pid>>16))<16;m.egg=(u32(x+0x74)&0x40000000)!=0;
 + m.level=x[0xec];m.hp=u16(x+0xf0);m.maxhp=u16(x+0xf2);
 + if(m.species<1||m.species>807||m.item>1200||m.ability<1||m.ability>255||x[0x1c]>24||!m.ot||m.level<1||m.level>100||m.maxhp<1||m.maxhp>2000||m.hp>m.maxhp)return false;
 + for(int i=0;i<5;i++){m.stats[i]=u16(x+0xf4+2*i);if(!m.stats[i]||m.stats[i]>2000)return false;}
@@ -5360,6 +6491,85 @@
 +inline int match(const std::vector<Mon>&a,const std::vector<Mon>&b){int n=0;for(auto&m:a)for(auto&x:b)if(m.ec==x.ec&&m.pid==x.pid&&m.ot==x.ot)n++;return n;}
 +inline bool sameTeam(const std::vector<Mon>&a,const std::vector<Mon>&b){if(a.size()!=b.size())return false;for(size_t i=0;i<a.size();i++)if(a[i].ec!=b[i].ec||a[i].pid!=b[i].pid||a[i].hp!=b[i].hp||a[i].level!=b[i].level||a[i].moves!=b[i].moves||a[i].ability!=b[i].ability||a[i].item!=b[i].item||a[i].species!=b[i].species)return false;return true;}
 +}
+diff --git a/src/common/red_tracking.h b/src/common/red_tracking.h
+new file mode 100644
+index 0000000..c162136
+--- /dev/null
++++ b/src/common/red_tracking.h
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include "common/red_native_data.h"
++#include <mutex>
++#include <memory>
++
++namespace RedNative {
++struct RouteData {
++    int place;
++    std::optional<std::vector<Encounter>> rows;
++};
++struct LinkedFrame : Snapshot {
++    bool catalog_ready = false;
++    std::shared_ptr<const RouteData> route;
++    // One six-bit mask per encounter. A match is by species, including alternate forms.
++    std::vector<unsigned> team_slots;
++};
++
++// One writer (emulation thread). Qt receives a coherent copy without accessing RomFS.
++class Tracker {
++    std::mutex gate;
++    LinkedFrame latest;
++    int proposed = -1;
++    int cached_zone = -1;
++    unsigned retry_ticks = 0;
++    std::shared_ptr<const RouteData> cached;
++public:
++    void Publish(Snapshot sample, const Catalog& catalog) {
++        LinkedFrame next;
++        static_cast<Snapshot&>(next) = std::move(sample);
++        next.catalog_ready = catalog.ready;
++        if (!next.valid || next.ambiguous) {
++            next.party.clear();
++            next.valid = false;
++            next.zone = -1;
++        }
++        if (!catalog.ready || next.zone < 0 || size_t(next.zone) >= catalog.zones.size())
++            next.zone = -1;
++        const int candidate = next.zone;
++        if (candidate != proposed) next.zone = -1;
++        proposed = candidate;
++        if (next.zone >= 0) {
++            if (cached_zone != next.zone || !cached || (!cached->rows && retry_ticks == 0)) {
++                cached = std::make_shared<RouteData>(RouteData{
++                    catalog.zones[next.zone].place, catalog.ForZone(next.zone)});
++                cached_zone = next.zone;
++                retry_ticks = 7;
++            } else if (retry_ticks) {
++                --retry_ticks;
++            }
++            next.route = cached;
++            if (cached->rows) {
++                for (const auto& row : *cached->rows) {
++                    unsigned mask = 0;
++                    for (size_t i=0; i<next.party.size() && i<6; ++i) {
++                        const auto& member = next.party[i];
++                        if (!member.egg && member.species == row.species) mask |= 1u << i;
++                    }
++                    next.team_slots.push_back(mask);
++                }
++            }
++        }
++        std::lock_guard lock(gate);
++        latest = std::move(next);
++    }
++    LinkedFrame Copy() {
++        std::lock_guard lock(gate);
++        return latest;
++    }
++};
++}
+diff --git a/src/core/hle/service/fs/archive.cpp b/src/core/hle/service/fs/archive.cpp
+index 24ec1da..70c95f5 100644
 --- a/src/core/hle/service/fs/archive.cpp
 +++ b/src/core/hle/service/fs/archive.cpp
 @@ -2,6 +2,7 @@
@@ -5370,7 +6580,7 @@
  #include <algorithm>
  #include <cstddef>
  #include <memory>
-@@ -370,7 +371,8 @@
+@@ -370,7 +371,8 @@ void ArchiveManager::RegisterArchiveTypes() {
                    sdmc_directory);
  
      // Create the SaveData archive
@@ -5380,7 +6590,7 @@
      auto savedata_factory = std::make_unique<FileSys::ArchiveFactory_SaveData>(sd_savedata_source);
      RegisterArchiveType(std::move(savedata_factory), ArchiveIdCode::SaveData);
      auto other_savedata_permitted_factory =
-@@ -383,7 +385,7 @@
+@@ -383,7 +385,7 @@ void ArchiveManager::RegisterArchiveTypes() {
                          ArchiveIdCode::OtherSaveDataGeneral);
  
      auto extsavedata_factory = std::make_unique<FileSys::ArchiveFactory_ExtSaveData>(
@@ -5389,7 +6599,7 @@
      RegisterArchiveType(std::move(extsavedata_factory), ArchiveIdCode::ExtSaveData);
  
      auto sharedextsavedata_factory = std::make_unique<FileSys::ArchiveFactory_ExtSaveData>(
-@@ -391,7 +393,7 @@
+@@ -391,7 +393,7 @@ void ArchiveManager::RegisterArchiveTypes() {
      RegisterArchiveType(std::move(sharedextsavedata_factory), ArchiveIdCode::SharedExtSaveData);
  
      auto bossextsavedata_factory = std::make_unique<FileSys::ArchiveFactory_ExtSaveData>(
@@ -5398,6 +6608,8 @@
      RegisterArchiveType(std::move(bossextsavedata_factory), ArchiveIdCode::BossExtSaveData);
  
      auto nand_rw = std::make_unique<FileSys::ArchiveFactory_NAND>(nand_directory,
+diff --git a/src/core/savestate.cpp b/src/core/savestate.cpp
+index 2337bcc..370adf5 100644
 --- a/src/core/savestate.cpp
 +++ b/src/core/savestate.cpp
 @@ -2,6 +2,7 @@
@@ -5408,7 +6620,7 @@
  #include <chrono>
  #include <sstream>
  #include <cryptopp/hex.h>
-@@ -41,11 +42,11 @@
+@@ -41,11 +42,11 @@ constexpr std::array<u8, 4> header_magic_bytes{{'C', 'S', 'T', 0x1B}};
  static std::string GetSaveStatePath(u64 program_id, u64 movie_id, u32 slot) {
      if (movie_id) {
          return fmt::format("{}{:016X}.movie{:016X}.{:02d}.cst",
