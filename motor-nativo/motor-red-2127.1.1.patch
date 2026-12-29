@@ -359,7 +359,7 @@ index 5e591b8..e1a29a3 100644
                  // Notify frontend we shutdown
                  emit ErrorThrown(result, "");
 diff --git a/src/citra_qt/citra_qt.cpp b/src/citra_qt/citra_qt.cpp
-index f60a108..27b7c12 100644
+index f60a108..f81734d 100644
 --- a/src/citra_qt/citra_qt.cpp
 +++ b/src/citra_qt/citra_qt.cpp
 @@ -2,6 +2,11 @@
@@ -374,17 +374,18 @@ index f60a108..27b7c12 100644
  #include <clocale>
  #include <format>
  #include <iostream>
-@@ -76,6 +81,9 @@
+@@ -76,6 +81,10 @@
  #include "citra_qt/movie/movie_play_dialog.h"
  #include "citra_qt/movie/movie_record_dialog.h"
  #include "citra_qt/multiplayer/state.h"
 +#include "citra_qt/multiplayer/host_room.h"
 +#include "citra_qt/multiplayer/direct_connect.h"
 +#include "citra_qt/pokelink_home.h"
++#include "citra_qt/red_start.h"
  #include "citra_qt/qt_image_interface.h"
  #include "citra_qt/qt_swizzle.h"
  #include "citra_qt/uisettings.h"
-@@ -571,6 +579,33 @@ GMainWindow::~GMainWindow() {
+@@ -571,6 +580,33 @@ GMainWindow::~GMainWindow() {
      Network::Shutdown();
  }
  
@@ -418,7 +419,7 @@ index f60a108..27b7c12 100644
  void GMainWindow::InitializeWidgets() {
      render_window = new GRenderWindow(this, emu_thread.get(), system, false);
      secondary_window = new GRenderWindow(this, emu_thread.get(), system, true);
-@@ -582,11 +617,76 @@ void GMainWindow::InitializeWidgets() {
+@@ -582,11 +618,90 @@ void GMainWindow::InitializeWidgets() {
      ui->action_Dump_Video->setVisible(false);
  #endif
      game_list = new GameList(*play_time_manager, this);
@@ -431,7 +432,21 @@ index f60a108..27b7c12 100644
      game_list_placeholder->setVisible(false);
 +    auto* pages = new QStackedWidget(this);
 +    pages->setObjectName(QStringLiteral("plPages"));
-+    auto* home = new PokeLink::Home(game_list->GetModel(),pages);
++    auto* home = new PokeLink::Start(pages,[this]{
++        QStringList paths;
++        auto* model=game_list->GetModel();
++        for(int i=0;i<model->rowCount();++i){
++            auto* group=model->item(i,0);
++            if(!group)continue;
++            for(int j=0;j<group->rowCount();++j){
++                auto* row=group->child(j);
++                if(row && row->type()==int(GameListItemType::Game))
++                    paths.append(row->data(GameListItemPath::FullPathRole).toString());
++            }
++        }
++        for(const auto& file:UISettings::values.recent_files)paths.append(file);
++        return paths;
++    });
 +    pages->addWidget(home);
 +    auto* classic=new QWidget(pages);
 +    auto* classicLayout=new QVBoxLayout(classic);
@@ -444,7 +459,7 @@ index f60a108..27b7c12 100644
 +    connect(back,&QPushButton::clicked,pages,[pages]{pages->setCurrentIndex(0);});
 +    connect(game_list,&GameList::PopulatingCompleted,home,[home]{home->reload();});
 +    home->setLaunch([this](QString file){ OnGameListLoadFile(file); });
-+    home->on(QStringLiteral("classic"),[pages]{pages->setCurrentIndex(1);});
++
 +    home->on(QStringLiteral("folder"),[this]{OnGameListAddDirectory();});
 +    home->on(QStringLiteral("opts"),[this]{ui->action_Configure->trigger();});
 +    home->on(QStringLiteral("open"),[this]{OnMenuLoadFile();});
@@ -497,7 +512,7 @@ index f60a108..27b7c12 100644
  
      loading_screen = new LoadingScreen(this);
      loading_screen->hide();
-@@ -594,6 +694,7 @@ void GMainWindow::InitializeWidgets() {
+@@ -594,6 +709,7 @@ void GMainWindow::InitializeWidgets() {
      connect(loading_screen, &LoadingScreen::Hidden, this, [&] {
          loading_screen->Clear();
          if (emulation_running) {
@@ -505,7 +520,7 @@ index f60a108..27b7c12 100644
              render_window->show();
              render_window->setFocus();
              render_window->activateWindow();
-@@ -866,6 +967,8 @@ void GMainWindow::InitializeSaveStateMenuActions() {
+@@ -866,6 +982,8 @@ void GMainWindow::InitializeSaveStateMenuActions() {
          actions_load_state[0]->trigger();
      });
  
@@ -514,7 +529,7 @@ index f60a108..27b7c12 100644
      connect(ui->menu_Load_State->menuAction(), &QAction::hovered, this,
              &GMainWindow::UpdateSaveStates);
      connect(ui->menu_Save_State->menuAction(), &QAction::hovered, this,
-@@ -1220,6 +1323,87 @@ void GMainWindow::ConnectWidgetEvents() {
+@@ -1220,6 +1338,87 @@ void GMainWindow::ConnectWidgetEvents() {
  }
  
  void GMainWindow::ConnectMenuEvents() {
@@ -602,7 +617,7 @@ index f60a108..27b7c12 100644
      const auto connect_menu = [&](QAction* action, const auto& event_fn,
                                    QAction::MenuRole role = QAction::NoRole) {
          action->setMenuRole(role);
-@@ -1652,11 +1836,66 @@ void GMainWindow::BootGame(const QString& filename) {
+@@ -1652,11 +1851,66 @@ void GMainWindow::BootGame(const QString& filename) {
      game_list->SaveInterfaceLayout();
      config->Save();
  
@@ -669,7 +684,7 @@ index f60a108..27b7c12 100644
  
      // Set everything up
      if (movie_record_on_start) {
-@@ -1717,8 +1956,8 @@ void GMainWindow::BootGame(const QString& filename) {
+@@ -1717,8 +1971,8 @@ void GMainWindow::BootGame(const QString& filename) {
      // Update the GUI
      registersWidget->OnDebugModeEntered();
      if (ui->action_Single_Window_Mode->isChecked()) {
@@ -680,7 +695,7 @@ index f60a108..27b7c12 100644
      }
      status_bar_update_timer.start(1000);
  
-@@ -1762,6 +2001,7 @@ void GMainWindow::ShutdownGame() {
+@@ -1762,6 +2016,7 @@ void GMainWindow::ShutdownGame() {
      discord_rpc->Pause();
  #endif
  
@@ -688,7 +703,7 @@ index f60a108..27b7c12 100644
      emu_thread->RequestStop();
  
      // Release emu threads from any breakpoints
-@@ -1788,6 +2028,15 @@ void GMainWindow::ShutdownGame() {
+@@ -1788,6 +2043,15 @@ void GMainWindow::ShutdownGame() {
      emu_thread = nullptr;
  
      system.EjectCartridge();
@@ -704,7 +719,7 @@ index f60a108..27b7c12 100644
  
      OnCloseMovie();
  
-@@ -1807,12 +2056,9 @@ void GMainWindow::ShutdownGame() {
+@@ -1807,12 +2071,9 @@ void GMainWindow::ShutdownGame() {
      loading_screen->hide();
      loading_screen->Clear();
  
@@ -720,7 +735,7 @@ index f60a108..27b7c12 100644
  
      setMouseTracking(false);
  
-@@ -1843,6 +2089,12 @@ void GMainWindow::ShutdownGame() {
+@@ -1843,6 +2104,12 @@ void GMainWindow::ShutdownGame() {
      // When closing the game, destroy the GLWindow to clear the context after the game is closed
      render_window->ReleaseRenderTarget();
      secondary_window->ReleaseRenderTarget();
@@ -733,7 +748,7 @@ index f60a108..27b7c12 100644
  }
  
  #ifdef ENABLE_DEVELOPER_OPTIONS
-@@ -2393,8 +2645,6 @@ void GMainWindow::OnGameListAddDirectory() {
+@@ -2393,8 +2660,6 @@ void GMainWindow::OnGameListAddDirectory() {
  }
  
  void GMainWindow::OnGameListShowList(bool show) {
@@ -742,7 +757,7 @@ index f60a108..27b7c12 100644
      game_list->setVisible(show);
      game_list_placeholder->setVisible(!show);
  };
-@@ -2899,6 +3149,7 @@ void GMainWindow::HideFullscreen() {
+@@ -2899,6 +3164,7 @@ void GMainWindow::HideFullscreen() {
  }
  
  void GMainWindow::ToggleWindowMode() {
@@ -750,7 +765,7 @@ index f60a108..27b7c12 100644
      if (ui->action_Single_Window_Mode->isChecked()) {
          // Render in the main window...
          UISettings::values.renderwindow_geometry = render_window->saveGeometry();
-@@ -2907,7 +3158,7 @@ void GMainWindow::ToggleWindowMode() {
+@@ -2907,7 +3173,7 @@ void GMainWindow::ToggleWindowMode() {
          if (emulation_running) {
              render_window->setVisible(true);
              render_window->setFocus();
@@ -759,7 +774,7 @@ index f60a108..27b7c12 100644
          }
  
      } else {
-@@ -2917,12 +3168,13 @@ void GMainWindow::ToggleWindowMode() {
+@@ -2917,12 +3183,13 @@ void GMainWindow::ToggleWindowMode() {
          if (emulation_running) {
              render_window->setVisible(true);
              render_window->restoreGeometry(UISettings::values.renderwindow_geometry);
@@ -774,7 +789,7 @@ index f60a108..27b7c12 100644
      if (!emulation_running) {
          return;
      }
-@@ -2942,6 +3194,7 @@ void GMainWindow::UpdateSecondaryWindowVisibility() {
+@@ -2942,6 +3209,7 @@ void GMainWindow::UpdateSecondaryWindowVisibility() {
  }
  
  void GMainWindow::ChangeScreenLayout() {
@@ -782,7 +797,7 @@ index f60a108..27b7c12 100644
      Settings::LayoutOption new_layout = Settings::LayoutOption::Default;
      if (ui->action_Screen_Layout_Default->isChecked()) {
          new_layout = Settings::LayoutOption::Default;
-@@ -3038,6 +3291,7 @@ void GMainWindow::AdjustSpeedLimit(bool increase) {
+@@ -3038,6 +3306,7 @@ void GMainWindow::AdjustSpeedLimit(bool increase) {
  }
  
  void GMainWindow::ToggleScreenLayout() {
@@ -790,7 +805,7 @@ index f60a108..27b7c12 100644
      const Settings::LayoutOption new_layout = []() {
          const Settings::LayoutOption current_layout = Settings::values.layout_option.GetValue();
          std::vector<Settings::LayoutOption> layouts_to_cycle =
-@@ -3065,11 +3319,13 @@ void GMainWindow::ToggleScreenLayout() {
+@@ -3065,11 +3334,13 @@ void GMainWindow::ToggleScreenLayout() {
  }
  
  void GMainWindow::OnSwapScreens() {
@@ -804,7 +819,7 @@ index f60a108..27b7c12 100644
      Settings::values.upright_screen = ui->action_Screen_Layout_Upright_Screens->isChecked();
      system.ApplySettings();
  }
-@@ -4619,12 +4875,12 @@ void GMainWindow::UpdateWindowTitle() {
+@@ -4619,12 +4890,12 @@ void GMainWindow::UpdateWindowTitle() {
      const QString full_name = QString::fromUtf8(Common::g_build_fullname);
  
      if (game_title.isEmpty()) {
@@ -821,7 +836,7 @@ index f60a108..27b7c12 100644
                                               .arg(full_name, game_title, tr("Secondary Window")));
      }
  }
-@@ -4632,9 +4888,9 @@ void GMainWindow::UpdateWindowTitle() {
+@@ -4632,9 +4903,9 @@ void GMainWindow::UpdateWindowTitle() {
  void GMainWindow::UpdateUISettings() {
      if (!ui->action_Fullscreen->isChecked()) {
          UISettings::values.geometry = saveGeometry();
@@ -833,7 +848,7 @@ index f60a108..27b7c12 100644
          UISettings::values.secondarywindow_geometry = secondary_window->saveGeometry();
      }
      UISettings::values.state = saveState();
-@@ -4642,7 +4898,7 @@ void GMainWindow::UpdateUISettings() {
+@@ -4642,7 +4913,7 @@ void GMainWindow::UpdateUISettings() {
      UISettings::values.microprofile_geometry = microProfileDialog->saveGeometry();
      UISettings::values.microprofile_visible = microProfileDialog->isVisible();
  #endif
@@ -842,6 +857,100 @@ index f60a108..27b7c12 100644
      UISettings::values.fullscreen = ui->action_Fullscreen->isChecked();
      UISettings::values.display_titlebar = ui->action_Display_Dock_Widget_Headers->isChecked();
      UISettings::values.show_filter_bar = ui->action_Show_Filter_Bar->isChecked();
+diff --git a/src/citra_qt/red_start.h b/src/citra_qt/red_start.h
+new file mode 100644
+index 0000000..d54b23a
+--- /dev/null
++++ b/src/citra_qt/red_start.h
+@@ -0,0 +1,88 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <QWebEngineView>
++#include <QWebEngineSettings>
++#include <QWebEnginePage>
++#include <QFileDialog>
++#include <QJsonDocument>
++#include <QJsonArray>
++#include <QJsonObject>
++#include <QSettings>
++#include <QTimer>
++#include <QCoreApplication>
++#include <functional>
++namespace PokeLink {
++class StartPage final : public QWebEnginePage {
++public:
++    explicit StartPage(QWidget* owner):QWebEnginePage(owner),window(owner){}
++    QWidget* window;
++    QStringList games;
++    std::function<void(QString)> launch;
++    QHash<QString,std::function<void()>> actions;
++    QString choice;
++    const QUrl start=QUrl::fromLocalFile(QCoreApplication::applicationDirPath()+QStringLiteral("/Inicio.html"));
++    bool acceptNavigationRequest(const QUrl& url,NavigationType,bool main) override {
++        return main && url==start;
++    }
++    bool javaScriptPrompt(const QUrl&,const QString& msg,const QString& arg,QString* result) override {
++        if(url()!=start || msg!=QStringLiteral("RED"))return false;
++        const auto request=QJsonDocument::fromJson(arg.toUtf8()).object();
++        const auto op=request.value(QStringLiteral("action")).toString();
++        const auto id=request.value(QStringLiteral("id")).toString();
++        QSettings cfg(QStringLiteral("PokemonRED"),QStringLiteral("Inicio06"));
++        auto paths=cfg.value(QStringLiteral("roms")).toStringList();
++        if(op==QStringLiteral("add")){
++            auto file=QFileDialog::getOpenFileName(window,tr("Agregar ROM"),{},QStringLiteral("Nintendo 3DS (*.cci *.3ds *.cxi *.3dsx)"));
++            if(!file.isEmpty()&&!paths.contains(file)){
++                paths.prepend(file);
++                cfg.setValue(QStringLiteral("roms"),paths);
++            }
++        }
++        paths.append(games);
++        paths.removeDuplicates();
++        QJsonArray list;
++        bool found=false;
++        for(const auto& path:paths){
++            QFileInfo info(path);
++            if(!info.isFile())continue;
++            const auto key=info.absoluteFilePath();
++            list.append(QJsonObject{{QStringLiteral("id"),key},{QStringLiteral("name"),info.completeBaseName()},{QStringLiteral("file"),info.fileName()}});
++            if(key==id)found=true;
++        }
++        if(op==QStringLiteral("play")){
++            if(!found||!launch)return false;
++            choice=id;
++            QTimer::singleShot(0,this,[this,id]{launch(id);});
++        }else if(actions.contains(op)){
++            QTimer::singleShot(0,this,[this,op]{actions.value(op)();});
++        }
++        *result=QString::fromUtf8(QJsonDocument(list).toJson(QJsonDocument::Compact));
++        return true;
++    }
++};
++class Start final:public QWebEngineView {
++    StartPage* bridge;
++    std::function<QStringList()> scan;
++public:
++    Start(QWidget* parent,std::function<QStringList()> source):QWebEngineView(parent),bridge(new StartPage(this)),scan(std::move(source)){
++        setPage(bridge);
++        settings()->setAttribute(QWebEngineSettings::PlaybackRequiresUserGesture,false);
++        settings()->setAttribute(QWebEngineSettings::LocalContentCanAccessRemoteUrls,false);
++        reload();
++        load(bridge->start);
++    }
++    void reload(){bridge->games=scan();}
++    void setLaunch(std::function<void(QString)> f){bridge->launch=std::move(f);}
++    void on(const QString& key,std::function<void()> f){bridge->actions.insert(key,std::move(f));}
++    QString selected() const{return bridge->choice;}
++protected:
++    void hideEvent(QHideEvent* event) override{
++        QWebEngineView::hideEvent(event);
++        page()->runJavaScript(QStringLiteral("document.querySelectorAll('video').forEach(v=>{if(!v.paused){v.dataset.resume='1';v.pause()}})"));
++    }
++    void showEvent(QShowEvent* event) override{
++        QWebEngineView::showEvent(event);
++        page()->runJavaScript(QStringLiteral("document.querySelectorAll('video[data-resume]').forEach(v=>{delete v.dataset.resume;v.play()})"));
++    }
++};
++}
 diff --git a/src/citra_qt/multiplayer/host_room.cpp b/src/citra_qt/multiplayer/host_room.cpp
 index bd98a3d..229ca18 100644
 --- a/src/citra_qt/multiplayer/host_room.cpp
