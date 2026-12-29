@@ -1,0 +1,62 @@
+name: Medidor RED - Windows x64
+on:
+  push:
+    branches: [pokelink-lector-html-06]
+    paths: ['tools/medidor/**', '.github/workflows/medidor-red.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  medidor:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: tools/medidor
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/medidor
+      - uses: azahar-emu/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Pruebas unitarias y compilación
+        run: |
+          go version
+          go test -v .
+          if ($LASTEXITCODE) { throw 'Pruebas fallidas' }
+          go vet .
+          if ($LASTEXITCODE) { throw 'Error de análisis' }
+          go build -buildvcs=false -trimpath -ldflags="-s -w" -o Medidor-RED.exe .
+          if ($LASTEXITCODE) { throw 'Error de compilación' }
+          Get-FileHash Medidor-RED.exe | Format-List
+          cl /nologo /std:c++20 /EHsc /O2 testdata/smoke.cpp /Fe:PokeLink-R41.exe user32.lib
+          if ($LASTEXITCODE) { throw 'No se compiló la prueba' }
+      - name: Verificar informes con y sin PresentMon
+        run: |
+          New-Item -ItemType Directory -Path bin,user | Out-Null
+          foreach ($mode in @('16','ring32')) {
+            if ($mode -eq 'ring32') {
+              $file = 'bin/PresentMon-2.6.1-x64.exe'
+              Invoke-WebRequest -Uri "https://github.com/GameTechDev/PresentMon/releases/download/v2.6.1/PresentMon-2.6.1-x64.exe" -OutFile $file
+              if ((Get-FileHash $file).Hash -ne '809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a') {throw 'Hash inesperado'}
+            }
+            "" | .\Medidor-RED.exe $mode
+            $report = Get-Item "Medicion-RED-$mode-*.zip"
+            Expand-Archive $report "$mode"
+            Get-Content "$mode/Resumen.txt"
+            if ((Get-Content "$mode/Recursos.csv").Count -lt 4) { throw 'Sin recursos' }
+            if ((Get-Content "$mode/Intervalos-motor.csv").Count -ne 6) { throw 'Sin intervalos internos' }
+            if (Select-String -Quiet -Pattern 'private fixture' -Path "$mode/Motor.txt") {throw 'Error de filtrado'}
+            if ($mode -eq 'ring32') {
+              if (!(Test-Path "$mode/Presentaciones.csv")) {throw 'PresentMon no se lanzó'}
+              Get-Content "$mode/Presentaciones.csv" -TotalCount 3
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Medidor-RED-x64
+          path: tools/medidor/Medidor-RED.exe
+          retention-days: 14
