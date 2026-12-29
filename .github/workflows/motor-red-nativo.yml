@@ -44,6 +44,10 @@ jobs:
           cl /nologo /std:c++20 /EHsc /utf-8 /O2 /I motor-src\src motor-src\red-tests\test_native.cpp /Fe:test_native.exe
           if errorlevel 1 exit /b 1
           test_native.exe
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++20 /EHsc /utf-8 /O2 /I motor-src\src motor-src\red-tests\tracking.cpp /Fe:tracking.exe
+          if errorlevel 1 exit /b 1
+          tracking.exe
       - name: Configurar CMake
         shell: pwsh
         env:
@@ -59,7 +63,25 @@ jobs:
           cmake --build build-red --target bundle --parallel 3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path build-red/bundle/PokeLink.exe)) { throw 'No se generó PokeLink.exe' }
-          Copy-Item motor-nativo/README.md build-red/bundle/LEEME_RED_NATIVO.md
+          $qt = ((Get-Content build-red/CMakeCache.txt | Select-String '^QT_TARGET_PATH:STRING=') -split '=',2)[1]
+          $dest = 'build-red/bundle'
+          if (!(Test-Path "$dest/QtWebEngineProcess.exe")) {Copy-Item "$qt/bin/QtWebEngineProcess.exe" $dest}
+          Copy-Item "$qt/resources" "$dest/" -Recurse -Force
+          New-Item "$dest/translations/qtwebengine_locales" -ItemType Directory -Force | Out-Null
+          foreach ($lang in 'en-US','es','es-419') {
+            if (Test-Path "$qt/translations/qtwebengine_locales/$lang.pak") {
+              Copy-Item "$qt/translations/qtwebengine_locales/$lang.pak" "$dest/translations/qtwebengine_locales/"
+            }
+          }
+          foreach ($file in 'Qt6WebEngineWidgets.dll','Qt6WebEngineCore.dll','resources/icudtl.dat','plugins/platforms/qwindows.dll','translations/qtwebengine_locales/en-US.pak') {
+            if (!(Test-Path "$dest/$file")) {throw "Falta $file"}
+          }
+          $proc = Start-Process -FilePath (Resolve-Path "$dest/PokeLink.exe") -WorkingDirectory (Resolve-Path $dest) -PassThru
+          Start-Sleep -Seconds 8
+          if ($proc.HasExited) {throw "Error de inicio $($proc.ExitCode)"}
+          Write-Host "Inicio Windows: $($proc.MainWindowTitle)"
+          $proc.Kill()
+          $proc.WaitForExit()
           Copy-Item motor-nativo/motor-red-2127.1.1.patch build-red/bundle/
           Copy-Item motor-nativo/LICENSE.txt build-red/bundle/LICENSE_RED.txt
           Copy-Item motor-src/red-tests build-red/bundle/ -Recurse
@@ -67,6 +89,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-FileHash build-red/bundle/PokeLink.exe -Algorithm SHA256 | Format-List | Out-File build-red/bundle/SHA256-motor.txt
       - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('build-red/bundle/PokeLink.exe') != ''
         with:
           name: PokeLink_Windows_x64
           path: build-red/bundle/

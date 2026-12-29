@@ -5906,10 +5906,10 @@ index 0000000..d048ddb
 +}
 diff --git a/src/citra_qt/red_toolbar.h b/src/citra_qt/red_toolbar.h
 new file mode 100644
-index 0000000..0a0be03
+index 0000000..524435e
 --- /dev/null
 +++ b/src/citra_qt/red_toolbar.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,73 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "citra_qt/red_ui_controls.h"
@@ -5925,6 +5925,7 @@ index 0000000..0a0be03
 +    QPushButton *load, *save, *swap, *mute, *speed, *fullscreen;
 +    QSlider* volume;
 +    QLabel* percent; QLabel* regionLabel;
++    bool silenced = false;
 +
 +    explicit Toolbar(QWidget* parent, const QString& region) : QWidget(parent) {
 +        setObjectName(QStringLiteral("trainerBar"));
@@ -5974,6 +5975,7 @@ index 0000000..0a0be03
 +    }
 +    void Sync(int level,bool silent,int rate) {
 +        const QSignalBlocker block(volume);
++        silenced = silent;
 +        if(!volume->isSliderDown()) volume->setValue(level);
 +        percent->setText(QString::number(volume->value())+QStringLiteral("%"));
 +        mute->setIcon(ControlIcon(silent?UiIcon::Muted:UiIcon::Audio));
@@ -6028,10 +6030,10 @@ index 0000000..608eb0c
 +}
 diff --git a/src/citra_qt/red_web.h b/src/citra_qt/red_web.h
 new file mode 100644
-index 0000000..e60b309
+index 0000000..c4a301f
 --- /dev/null
 +++ b/src/citra_qt/red_web.h
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,152 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "citra_qt/red_game_panel.h"
@@ -6054,7 +6056,7 @@ index 0000000..e60b309
 +        party.append(QJsonArray{m.egg?Txt("Huevo"):Labels::Name(labels.species,m.species),
 +            m.egg?0:m.species,m.level,m.hp,m.maxhp,Labels::Name(labels.abilities,m.ability),
 +            m.item?Labels::Name(labels.items,m.item):Txt("—"),stats,moves,
-+            QString::number(m.ec)+Txt("-")+QString::number(m.pid),m.form,m.shiny});
++            QString::number(m.ec)+Txt("-")+QString::number(m.pid),m.form,m.shiny,m.gender,m.species});
 +    }
 +    QString location=frame.catalog_ready?Txt("Detectando ubicación…"):Txt("Sin tabla de zonas");
 +    if(frame.route) {
@@ -6077,15 +6079,48 @@ index 0000000..e60b309
 +    bool swapped=false,ready=false,busy=false;
 +    QTimer timer;
 +    QByteArray previous;
++    ModelLibrary library{ModelDir()};
++    QSet<QString> delivered;
++    QJsonObject assets(const LinkedFrame& frame){
++        QJsonObject images;
++        int remaining=3*1024*1024;
++        auto include=[&](ModelRequest request){
++            const auto paths=library.Resolve(request);
++            if(paths.isEmpty())return;
++            const auto key=QStringLiteral("%1:%2:%3:%4:%5").arg(request.species).arg(request.form)
++                .arg(int(request.shiny)).arg(request.gender).arg(int(request.egg));
++            if(delivered.contains(key))return;
++            QFile f(paths.front());
++            if(f.size()>remaining || !f.open(QIODevice::ReadOnly))return;
++            const auto bytes=f.read(remaining+1);
++            if(bytes.isEmpty() || bytes.size()>remaining)return;
++            remaining-=int(bytes.size());
++            const auto format=bytes.startsWith("GIF")?Txt("gif"):Txt("png");
++            images.insert(key,Txt("data:image/")+format+Txt(";base64,")+QString::fromLatin1(bytes.toBase64()));
++            delivered.insert(key);
++        };
++        for(const auto& m:frame.party)
++            include({m.species,m.form,session->game.gen,m.gender,m.shiny,m.egg});
++        if(frame.route && frame.route->rows)
++            for(const auto& e:*frame.route->rows)
++                include({e.species,e.form,session->game.gen,2,false,false});
++        return images;
++    }
 +    void poll() {
 +        if(!ready||busy||!primary||!isVisible())return;
-+        auto data=QJsonDocument(SerializeFrame(session->Copy(),session->game.gen)).toJson(QJsonDocument::Compact);
++        auto frame=session->Copy();
++        auto object=SerializeFrame(frame,session->game.gen);
++        auto data=QJsonDocument(object).toJson(QJsonDocument::Compact);
 +        auto input=data==previous?QByteArrayLiteral("null"):data;
-+        previous=data;
++        if(previous!=data){
++            object.insert(Txt("assets"),assets(frame));
++            input=QJsonDocument(object).toJson(QJsonDocument::Compact);
++            previous=data;
++        }
 +        busy=true;
 +        QPointer<WebPanel> self(this);
 +        view->page()->runJavaScript(Txt("window.redSync && window.redSync(")+QString::fromUtf8(input)+
-+            Txt(",")+QString::number(bar->volume->value())+Txt(")"),[self](const QVariant& v){
++            Txt(",")+QString::number(bar->volume->value())+Txt(bar->silenced?",true)":",false)"),[self](const QVariant& v){
 +            if(!self)return;
 +            self->busy=false;
 +            if(!v.isValid()){self->previous.clear();return;}
@@ -6130,13 +6165,14 @@ index 0000000..e60b309
 +        view->settings()->setAttribute(QWebEngineSettings::LocalContentCanAccessFileUrls,false);
 +        view->settings()->setAttribute(QWebEngineSettings::JavascriptCanOpenWindows,false);
 +        connect(view,&QWebEngineView::loadFinished,this,[this](bool ok){
-+            ready=ok;previous.clear();poll();
++            ready=ok;previous.clear();delivered.clear();poll();
 +        });
 +        connect(bar->swap,&QPushButton::clicked,this,[this]{swapped=!swapped;poll();});
 +        connect(&timer,&QTimer::timeout,this,[this]{poll();});
 +        QUrl url=QUrl::fromLocalFile(QCoreApplication::applicationDirPath()+Txt("/RED_InGame_Temas.html"));
 +        url.setFragment(session->game.family==Family::ORAS?Txt("2"):Txt("5"));
-+        view->load(url);
++        if(QFileInfo::exists(url.toLocalFile()))view->load(url);
++        else view->setHtml(Txt("<body style='background:#101520;color:white'>Falta RED_InGame_Temas.html junto a PokeLink.exe. Extraé el paquete completo y reiniciá.</body>"));
 +    }
 +    void Attach(QWidget* p,QWidget* b){
 +        primary=p;secondary=b;
