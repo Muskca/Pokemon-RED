@@ -44,6 +44,7 @@ jobs:
               if ((Get-FileHash $file).Hash -ne '809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a') {throw 'Hash inesperado'}
             }
             "" | .\Medidor-RED.exe $mode
+            Get-Content synthetic.txt
             $report = Get-Item "Medicion-RED-$mode-*.zip"
             Expand-Archive $report "$mode"
             Get-Content "$mode/Resumen.txt"
@@ -55,6 +56,13 @@ jobs:
               Get-Content "$mode/Presentaciones.csv" -TotalCount 3
             }
           }
+          $env:RED_GL_BUFFERS='16'
+          $test = Start-Process -FilePath (Resolve-Path '.\PokeLink-R41.exe') -PassThru
+          $testid = $test.Id
+          & $file --process_id $testid --v1_metrics --qpc_time --no_track_input --no_track_gpu --no_track_display --output_stdout --no_console_stats --timed 6 --terminate_after_timed --session_name RED_SYNTHETIC > sample.csv
+          $test.WaitForExit()
+          Get-Content sample.csv -TotalCount 3
+          Write-Host "Synthetic CPU-only present lines = $((Get-Content sample.csv).Count)"
       - uses: actions/upload-artifact@v4
         with:
           name: Medidor-RED-x64

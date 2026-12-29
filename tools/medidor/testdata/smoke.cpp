@@ -24,6 +24,8 @@ int main(){
     ID3D11DeviceContext* ctx=nullptr;
     HRESULT hr=D3D11CreateDeviceAndSwapChain(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,
                       D3D11_SDK_VERSION,&d,&swap,&dev,nullptr,&ctx);
+    std::ofstream result("synthetic.txt");
+    result << "WARP creation hr=" << hr << std::endl;
     if (FAILED(hr)) {Sleep(3000);return 0;}
     ID3D11Texture2D* texture=nullptr;
     ID3D11RenderTargetView* view=nullptr;
@@ -34,7 +36,8 @@ int main(){
         while(PeekMessage(&msg,nullptr,0,0,PM_REMOVE))DispatchMessage(&msg);
         float color[]={0.2f,i/340.0f,0.5f,1};
         if(view)ctx->ClearRenderTargetView(view,color);
-        swap->Present(0,0);
+        const auto status=swap->Present(0,0);
+        if (i==0 || i==169)result << "Present hr=" << status << std::endl;
         Sleep(i==90?650:20);
     }
     return 0;
