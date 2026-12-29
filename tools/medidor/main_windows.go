@@ -54,7 +54,7 @@ func emulator() (target, error) {
 	for e = syscall.Process32First(h, &p); e == nil; e = syscall.Process32Next(h, &p) {
 		name := strings.ToLower(syscall.UTF16ToString(p.ExeFile[:]))
 		switch name {
-		case "pokelink.exe", "pokelink-r3.exe", "pokelink-r41.exe", "azahar.exe":
+		case "pokelink.exe", "pokelink-r3.exe", "pokelink-r42.exe", "azahar.exe":
 			if t.pid != 0 {
 				return target{}, fmt.Errorf("Hay varios emuladores abiertos. Deja una sola instancia y volve a abrir el medidor.")
 			}
@@ -259,7 +259,7 @@ func run() error {
 		return err
 	}
 	dir := filepath.Dir(self)
-	fmt.Println("Medidor RED 4.1 | Windows x64 | Solo datos locales")
+	fmt.Println("Medidor RED 4.2 | Windows x64 | Solo datos locales")
 	fmt.Println("Ctrl+Alt+F8 marca una pausa. Ctrl+Alt+F9 guarda y termina.")
 	fmt.Println("Tambien guarda al cerrar el emulador. Limite de 15 minutos.")
 	interrupts := make(chan os.Signal, 1)
@@ -284,7 +284,7 @@ func run() error {
 		}
 		mode = args[0]
 		switch mode {
-		case "16", "32", "64", "ring32", "ring64":
+		case "all2", "16", "32", "64", "ring32", "ring64":
 		default:
 			return fmt.Errorf("Perfil no valido")
 		}
@@ -292,17 +292,17 @@ func run() error {
 		if err != nil || !user.IsDir() {
 			return fmt.Errorf("Falta la carpeta user de la copia portable. No se inicio el motor.")
 		}
-		cmd := exec.Command(filepath.Join(dir, "PokeLink-R41.exe"))
+		cmd := exec.Command(filepath.Join(dir, "PokeLink-R42.exe"))
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(), "RED_GL_BUFFERS="+mode)
 		if err := cmd.Start(); err != nil {
-			return fmt.Errorf("No se pudo iniciar PokeLink-R41.exe. Extrae la actualizacion al lado de la copia de PokeLink.exe.")
+			return fmt.Errorf("No se pudo iniciar PokeLink-R42.exe. Extrae la actualizacion al lado de la copia de PokeLink-R41.exe.")
 		}
-		t = target{uint32(cmd.Process.Pid), "pokelink-r41.exe"}
+		t = target{uint32(cmd.Process.Pid), "pokelink-r42.exe"}
 		go cmd.Wait()
 	}
 	if t.pid == 0 {
-		fmt.Println("Esperando a PokeLink.exe, PokeLink-R41.exe o azahar.exe...")
+		fmt.Println("Esperando a PokeLink.exe, PokeLink-R42.exe o azahar.exe...")
 	}
 	for t.pid == 0 {
 		select {
@@ -406,10 +406,10 @@ loop:
 	}
 	var engineData engine
 	logState := "No se consultan registros de esta version"
-	if t.name == "pokelink-r41.exe" || t.name == "pokelink-r3.exe" || t.name == "pokelink.exe" {
+	if t.name == "pokelink-r42.exe" || t.name == "pokelink-r3.exe" || t.name == "pokelink.exe" {
 		logState = engineFile(gameDir, created, &engineData)
 	}
-	summary := fmt.Sprintf("Medidor RED 4.1 | %s | perfil solicitado %s | %d CPU logicas\nFin por %s. Duración %.2f s. Muestras de recursos %d. Marcas %d.\nETW = %s. Registro del motor = %s.\n", t.name, mode, runtime.NumCPU(), reason, elapsed/1000, rows, n, pm.status, logState)
+	summary := fmt.Sprintf("Medidor RED 4.2 | %s | perfil solicitado %s | %d CPU logicas\nFin por %s. Duración %.2f s. Muestras de recursos %d. Marcas %d.\nETW = %s. Registro del motor = %s.\n", t.name, mode, runtime.NumCPU(), reason, elapsed/1000, rows, n, pm.status, logState)
 	summary += fmt.Sprintf("Captura simple = %t. Caché .bin de OpenGL en el perfil portable, bytes al inicio y al final = %s y %s. VRAM del proceso disponible = %t.\n", simple, before, cacheBytes(gameDir), len(gpu) > 0)
 	summary += engineData.summary() + pm.summary()
 	summary += "\nReloj de CSV en ms desde el medidor. Motor.txt usa segundos desde el inicio del log. Edad aproximada del proceso al comenzar la captura en ms = " + age + ". Las ventanas de motor pueden incluir el inicio previo del proceso o faltar al final si se detuvo manualmente.\nLos tiempos internos y los intervalos entre presentaciones miden cosas distintas. No sumar los tiempos de GPU y shaders. Cada serie corresponde a una cadena de presentación. Menús, cambio de ventana y pausas voluntarias también generan huecos. E/S incluye otras operaciones además de disco. Campos vacíos indican datos ausentes.\n"

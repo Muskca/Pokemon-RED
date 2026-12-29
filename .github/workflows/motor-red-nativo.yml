@@ -96,6 +96,17 @@ jobs:
           & dumpbin /headers build-red/bundle/PokeLink.exe | Select-String -Pattern 'machine \(x64\)'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-FileHash build-red/bundle/PokeLink.exe -Algorithm SHA256 | Format-List | Out-File build-red/bundle/SHA256-motor.txt
+          New-Item -ItemType Directory -Path incremental | Out-Null
+          Copy-Item "$dest/PokeLink.exe" incremental/PokeLink-R42.exe
+          Get-ChildItem $dest -File -Recurse | ForEach-Object {
+            $name = [IO.Path]::GetRelativePath((Resolve-Path $dest).Path,$_.FullName).Replace('\','/')
+            "$((Get-FileHash -LiteralPath $_.FullName).Hash)  $name"
+          } | Set-Content incremental/manifest.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RED42-exe
+          path: incremental/
+          retention-days: 14
       - uses: actions/upload-artifact@v4
         if: always() && hashFiles('build-red/bundle/PokeLink.exe') != ''
         with:

@@ -6827,18 +6827,196 @@ index 0000000..691b709
 +    assert(RedLoad::Micros(std::chrono::milliseconds(50)) == 50000);
 +    std::cout << "RED3 OK: worker limits, exact source reuse, budget, isolated frame counters\n";
 +}
+diff --git a/src/common/red_buffer_stats.h b/src/common/red_buffer_stats.h
+new file mode 100644
+index 0000000..9c49fea
+--- /dev/null
++++ b/src/common/red_buffer_stats.h
+@@ -0,0 +1,158 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <string>
++#include "common/logging/log.h"
++#include "common/red_load_stats.h"
++
++namespace RedLoad {
++// Durations are CPU wall time inside GL, including any driver waits. They
++// are not GPU execution times. Aggregate normal calls without heap or I/O.
++enum class Stream { Vertex, Index, Uniform, Lut, Lighting, Screen, Count };
++enum class Op {
++    Create,
++    Bind,
++    Range,
++    Storage,
++    Allocate,
++    Map,
++    Flush,
++    Unmap,
++    SubData,
++    Fence,
++    Wait,
++    DeleteSync,
++    Reserve,
++    Commit,
++    Draw,
++    Release,
++    Count
++};
++inline constexpr std::array streams{"vertex", "index", "uniform", "lut", "lighting", "screen"};
++inline constexpr std::array operations{
++    "create",  "bind",  "range", "storage",     "data",    "map",    "flush", "unmap",
++    "subdata", "fence", "wait",  "delete_sync", "reserve", "commit", "draw",  "release"};
++static_assert(streams.size() == static_cast<unsigned>(Stream::Count));
++static_assert(operations.size() == static_cast<unsigned>(Op::Count));
++
++struct Timing {
++    std::int64_t total{}, worst{}, calls{}, slow{}, bytes{}, wraps{}, last_offset{}, max_offset{};
++    unsigned flags{};
++};
++struct Period {
++    std::array<std::array<Timing, operations.size()>, streams.size()> times{};
++    Clock::time_point start{};
++    std::int64_t frames{}, worst_us{}, over100{}, over250{}, over500{}, shader_us{}, stages{};
++    std::array<std::int64_t, 512> frame_times{};
++    unsigned messages{};
++    bool active{};
++};
++inline thread_local Period period{};
++
++class BufferTimer {
++public:
++    BufferTimer(Stream stream_, Op op_, std::int64_t offset_ = 0, std::int64_t size_ = 0,
++                unsigned flags_ = 0, bool wrap_ = false)
++        : stream{static_cast<unsigned>(stream_)}, op{static_cast<unsigned>(op_)}, offset{offset_},
++          size{size_}, flags{flags_}, wrap{wrap_}, start{Clock::now()} {}
++    ~BufferTimer() {
++        const auto ns =
++            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
++        auto& t = period.times[stream][op];
++        if (!period.active) {
++            period.start = start;
++            period.active = true;
++        }
++        ++t.calls;
++        t.bytes += size;
++        t.flags |= flags;
++        t.wraps += wrap;
++        t.last_offset = offset;
++        if (ns > t.worst)
++            t.max_offset = offset;
++        t.total += ns;
++        if (ns > t.worst)
++            t.worst = ns;
++        // Reserve/commit include GL calls timed below. Do not double count.
++        if (op == static_cast<unsigned>(Op::Reserve) || op == static_cast<unsigned>(Op::Commit) ||
++            op == static_cast<unsigned>(Op::Draw)) {
++            if (ns >= 1000000)
++                ++t.slow;
++            if (op != static_cast<unsigned>(Op::Draw))
++                return;
++        } else {
++            frame.buffer_ns += ns;
++            if (ns > frame.max_buffer_ns)
++                frame.max_buffer_ns = ns;
++            if (ns >= 1000000)
++                ++t.slow;
++        }
++        if (ns >= 1000000 && (period.messages++ < 16 || ns >= 50000000)) [[unlikely]] {
++            LOG_INFO(Render_OpenGL,
++                     "RED4 op stream={} call={} ns={} offset={} bytes={} flags={} wrap={} tid={} "
++                     "stages={} shader_us={}",
++                     streams[stream], operations[op], ns, offset, size, flags, wrap, ThreadID(),
++                     frame.stages, frame.shader_us);
++        }
++    }
++
++private:
++    unsigned stream, op;
++    std::int64_t offset, size;
++    unsigned flags;
++    bool wrap;
++    Clock::time_point start;
++};
++
++inline void ReportBuffers(bool final = false, std::int64_t frame_us = 0) {
++    if (!period.active)
++        return;
++    const auto elapsed = Micros(Clock::now() - period.start);
++    if (!final) {
++        period.frame_times[period.frames++] = frame_us;
++        period.stages += frame.stages;
++        period.shader_us += frame.shader_us;
++        if (frame_us > period.worst_us)
++            period.worst_us = frame_us;
++        period.over250 += frame_us > 250000;
++        period.over100 += frame_us > 100000;
++        period.over500 += frame_us > 500000;
++        if (elapsed < 2000000 && period.frames < 512)
++            return;
++    }
++    if (period.frames) {
++        // Batch actual measured frame times so the report can compute global
++        // percentiles without averaging percentiles from short windows.
++        for (std::int64_t base = 0; base < period.frames; base += 96) {
++            std::string samples;
++            samples.reserve(800);
++            for (auto i = base; i < period.frames && i < base + 96; ++i) {
++                if (i != base)
++                    samples.push_back(',');
++                samples += std::to_string(period.frame_times[i]);
++            }
++            LOG_INFO(Render_OpenGL, "RED4 frames_us={}", samples);
++        }
++        LOG_INFO(Render_OpenGL,
++                 "RED4 window tid={} us={} frames={} max_us={} gt100={} gt250={} gt500={} "
++                 "stages={} shader_us={}",
++                 ThreadID(), elapsed, period.frames, period.worst_us, period.over100,
++                 period.over250, period.over500, period.stages, period.shader_us);
++    }
++    for (unsigned i = 0; i < streams.size(); ++i) {
++        for (unsigned j = 0; j < operations.size(); ++j) {
++            const auto& t = period.times[i][j];
++            if (!t.calls)
++                continue;
++            LOG_INFO(Render_OpenGL,
++                     "RED4 stats stream={} call={} count={} sum_ns={} max_ns={} ge1ms={} bytes={} "
++                     "flags={} wraps={} last_offset={} max_offset={} tid={}",
++                     streams[i], operations[j], t.calls, t.total, t.worst, t.slow, t.bytes, t.flags,
++                     t.wraps, t.last_offset, t.max_offset, ThreadID());
++        }
++    }
++    period = {};
++}
++} // namespace RedLoad
 diff --git a/src/common/red_load_stats.h b/src/common/red_load_stats.h
 new file mode 100644
-index 0000000..c7edf9a
+index 0000000..30727cd
 --- /dev/null
 +++ b/src/common/red_load_stats.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,41 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#pragma once
 +#include <chrono>
 +#include <cstdint>
 +
++#ifdef _WIN32
++extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
++#else
++#include <functional>
++#include <thread>
++#endif
++
 +namespace RedLoad {
++inline auto ThreadID() {
++#ifdef _WIN32
++    return ::GetCurrentThreadId();
++#else
++    return std::hash<std::thread::id>{}(std::this_thread::get_id());
++#endif
++}
 +using Clock = std::chrono::steady_clock;
 +
 +// No per-draw logging, file access, lock or cross-thread accumulation. Numbers
@@ -6849,6 +7027,8 @@ index 0000000..c7edf9a
 +    std::int64_t shader_us{};
 +    std::int64_t rom_us{};
 +    std::int64_t cache_us{};
++    std::int64_t buffer_ns{};
++    std::int64_t max_buffer_ns{};
 +    unsigned stages{};
 +};
 +inline thread_local Frame frame{};
@@ -6904,19 +7084,20 @@ index 40297f9..8822f0a 100644
                        (seg.first - page));
          } else {
 diff --git a/src/core/perf_stats.cpp b/src/core/perf_stats.cpp
-index 422dd07..8a39637 100644
+index 422dd07..84071da 100644
 --- a/src/core/perf_stats.cpp
 +++ b/src/core/perf_stats.cpp
-@@ -11,6 +11,8 @@
+@@ -11,6 +11,9 @@
  #include <thread>
  #include <fmt/chrono.h>
  #include <fmt/format.h>
 +#include "common/red_load_stats.h"
++#include "common/red_buffer_stats.h"
 +#include "common/logging/log.h"
  #include "common/file_util.h"
  #include "common/settings.h"
  #include "core/core_timing.h"
-@@ -71,7 +73,9 @@ void PerfStats::BeginGPUProcessing() {
+@@ -71,7 +74,9 @@ void PerfStats::BeginGPUProcessing() {
  }
  
  void PerfStats::EndGPUProcessing() {
@@ -6927,7 +7108,7 @@ index 422dd07..8a39637 100644
  }
  
  void PerfStats::StartSwap() {
-@@ -79,12 +83,15 @@ void PerfStats::StartSwap() {
+@@ -79,12 +84,15 @@ void PerfStats::StartSwap() {
  }
  
  void PerfStats::EndSwap() {
@@ -6944,7 +7125,7 @@ index 422dd07..8a39637 100644
      frame_begin = Clock::now();
  }
  
-@@ -93,6 +100,13 @@ void PerfStats::EndSystemFrame() {
+@@ -93,6 +101,19 @@ void PerfStats::EndSystemFrame() {
  
      auto frame_end = Clock::now();
      const auto frame_time = frame_end - frame_begin;
@@ -6954,7 +7135,13 @@ index 422dd07..8a39637 100644
 +                       "compile_link_us={} rom_us={} cache_write_us={}",
 +                 RedLoad::Micros(frame_time), work.gpu_us, work.swap_us, work.stages,
 +                 work.shader_us, work.rom_us, work.cache_us);
++        if (RedLoad::period.active) {
++            LOG_INFO(Core, "RED4 frame us={} buffer_ns={} max_ns={} stages={} shader_us={}",
++                     RedLoad::Micros(frame_time), work.buffer_ns, work.max_buffer_ns,
++                     work.stages, work.shader_us);
++        }
 +    }
++    RedLoad::ReportBuffers(false, RedLoad::Micros(frame_time));
      if (current_index < perf_history.size()) {
          perf_history[current_index++] =
              std::chrono::duration<double, std::milli>(frame_time).count();
@@ -6984,6 +7171,128 @@ index ae9f38d..79ec63d 100644
          }
      }
  
+diff --git a/src/video_core/renderer_opengl/gl_rasterizer.cpp b/src/video_core/renderer_opengl/gl_rasterizer.cpp
+index 4cc7777..04d25f5 100644
+--- a/src/video_core/renderer_opengl/gl_rasterizer.cpp
++++ b/src/video_core/renderer_opengl/gl_rasterizer.cpp
+@@ -2,6 +2,7 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include "common/red_buffer_stats.h"
+ #include "common/alignment.h"
+ #include "common/assert.h"
+ #include "common/literals.h"
+@@ -91,7 +92,7 @@ RasterizerOpenGL::RasterizerOpenGL(Memory::MemorySystem& memory, Pica::PicaCore&
+       uniform_buffer{driver, GL_UNIFORM_BUFFER, UNIFORM_BUFFER_SIZE},
+       index_buffer{driver, GL_ELEMENT_ARRAY_BUFFER, INDEX_BUFFER_SIZE},
+       texture_buffer{driver, GL_TEXTURE_BUFFER, TextureBufferSize(driver, false)},
+-      texture_lf_buffer{driver, GL_TEXTURE_BUFFER, TextureBufferSize(driver, true)} {
++      texture_lf_buffer{driver, GL_TEXTURE_BUFFER, TextureBufferSize(driver, true), false, true} {
+ 
+     // Clipping plane 0 is always enabled for PICA fixed clip plane z <= 0
+     state.clip_distance[0] = true;
+@@ -161,7 +162,10 @@ RasterizerOpenGL::RasterizerOpenGL(Memory::MemorySystem& memory, Pica::PicaCore&
+     // Bind index buffer for hardware shader path
+     state.draw.vertex_array = hw_vao.handle;
+     state.Apply();
+-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, index_buffer.GetHandle());
++    {
++        RedLoad::BufferTimer timer(RedLoad::Stream::Index, RedLoad::Op::Bind);
++        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, index_buffer.GetHandle());
++    }
+ 
+     glEnable(GL_BLEND);
+ 
+@@ -536,6 +540,7 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
+         std::memcpy(buffer_ptr, index_data, index_buffer_size);
+         index_buffer.Unmap(index_buffer_size);
+ 
++        RedLoad::BufferTimer draw_timer(RedLoad::Stream::Vertex, RedLoad::Op::Draw);
+         glDrawRangeElementsBaseVertex(primitive_mode, vertex_array_info.vs_input_index_min,
+                                       vertex_array_info.vs_input_index_max,
+                                       regs.pipeline.num_vertices,
+@@ -543,6 +548,7 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
+                                       reinterpret_cast<const void*>(buffer_offset),
+                                       -static_cast<GLint>(vertex_array_info.vs_input_index_min));
+     } else {
++        RedLoad::BufferTimer draw_timer(RedLoad::Stream::Vertex, RedLoad::Op::Draw);
+         glDrawArrays(primitive_mode, 0, regs.pipeline.num_vertices);
+     }
+     return true;
+@@ -661,6 +667,7 @@ bool RasterizerOpenGL::Draw(bool accelerate, bool is_indexed) {
+             std::memcpy(vbo, vertex_batch.data() + base_vertex, vertex_size);
+             vertex_buffer.Unmap(vertex_size);
+ 
++            RedLoad::BufferTimer draw_timer(RedLoad::Stream::Vertex, RedLoad::Op::Draw);
+             glDrawArrays(GL_TRIANGLES, static_cast<GLint>(offset / sizeof(HardwareVertex)),
+                          static_cast<GLsizei>(vertices));
+         }
+@@ -931,7 +938,10 @@ void RasterizerOpenGL::SyncAndUploadLUTsLF() {
+     }
+ 
+     std::size_t bytes_used = 0;
+-    glBindBuffer(GL_TEXTURE_BUFFER, texture_lf_buffer.GetHandle());
++    {
++        RedLoad::BufferTimer timer(RedLoad::Stream::Lighting, RedLoad::Op::Bind);
++        glBindBuffer(GL_TEXTURE_BUFFER, texture_lf_buffer.GetHandle());
++    }
+     const auto [buffer, offset, invalidate] =
+         texture_lf_buffer.Map(max_size, sizeof(Common::Vec4f));
+ 
+@@ -982,7 +992,10 @@ void RasterizerOpenGL::SyncAndUploadLUTs() {
+     }
+ 
+     std::size_t bytes_used = 0;
+-    glBindBuffer(GL_TEXTURE_BUFFER, texture_buffer.GetHandle());
++    {
++        RedLoad::BufferTimer timer(RedLoad::Stream::Lut, RedLoad::Op::Bind);
++        glBindBuffer(GL_TEXTURE_BUFFER, texture_buffer.GetHandle());
++    }
+     const auto [buffer, offset, invalidate] = texture_buffer.Map(max_size, sizeof(Common::Vec4f));
+ 
+     if (invalidate) {
+@@ -1064,16 +1077,22 @@ void RasterizerOpenGL::UploadUniforms(bool accelerate_draw) {
+ 
+     if (vs_data_dirty || invalidate) {
+         std::memcpy(uniforms + used_bytes, &vs_data, sizeof(vs_data));
+-        glBindBufferRange(GL_UNIFORM_BUFFER, UniformBindings::VSData, uniform_buffer.GetHandle(),
+-                          offset + used_bytes, sizeof(vs_data));
++        {
++            RedLoad::BufferTimer timer(RedLoad::Stream::Uniform, RedLoad::Op::Range, offset + used_bytes, sizeof(vs_data));
++            glBindBufferRange(GL_UNIFORM_BUFFER, UniformBindings::VSData, uniform_buffer.GetHandle(),
++                              offset + used_bytes, sizeof(vs_data));
++        }
+         vs_data_dirty = false;
+         used_bytes += uniform_size_aligned_vs;
+     }
+ 
+     if (fs_data_dirty || invalidate) {
+         std::memcpy(uniforms + used_bytes, &fs_data, sizeof(fs_data));
+-        glBindBufferRange(GL_UNIFORM_BUFFER, UniformBindings::FSData, uniform_buffer.GetHandle(),
+-                          offset + used_bytes, sizeof(fs_data));
++        {
++            RedLoad::BufferTimer timer(RedLoad::Stream::Uniform, RedLoad::Op::Range, offset + used_bytes, sizeof(fs_data));
++            glBindBufferRange(GL_UNIFORM_BUFFER, UniformBindings::FSData, uniform_buffer.GetHandle(),
++                              offset + used_bytes, sizeof(fs_data));
++        }
+         fs_data_dirty = false;
+         used_bytes += uniform_size_aligned_fs;
+     }
+@@ -1082,8 +1101,11 @@ void RasterizerOpenGL::UploadUniforms(bool accelerate_draw) {
+         VSPicaUniformData vs_uniforms;
+         vs_uniforms.SetFromRegs(pica.vs_setup);
+         std::memcpy(uniforms + used_bytes, &vs_uniforms, sizeof(vs_uniforms));
+-        glBindBufferRange(GL_UNIFORM_BUFFER, UniformBindings::VSPicaData,
+-                          uniform_buffer.GetHandle(), offset + used_bytes, sizeof(vs_uniforms));
++        {
++            RedLoad::BufferTimer timer(RedLoad::Stream::Uniform, RedLoad::Op::Range, offset + used_bytes, sizeof(vs_uniforms));
++            glBindBufferRange(GL_UNIFORM_BUFFER, UniformBindings::VSPicaData,
++                              uniform_buffer.GetHandle(), offset + used_bytes, sizeof(vs_uniforms));
++        }
+         pica.vs_setup.uniforms_dirty = false;
+         used_bytes += uniform_size_aligned_vs_pica;
+     }
 diff --git a/src/video_core/renderer_opengl/gl_shader_disk_cache.cpp b/src/video_core/renderer_opengl/gl_shader_disk_cache.cpp
 index 3dae1fd..092e977 100644
 --- a/src/video_core/renderer_opengl/gl_shader_disk_cache.cpp
@@ -7279,7 +7588,7 @@ index 1443fe1..7fc5e4a 100644
      // The cache has been loaded at boot
      bool tried_to_load{};
 diff --git a/src/video_core/renderer_opengl/gl_shader_manager.cpp b/src/video_core/renderer_opengl/gl_shader_manager.cpp
-index 411b762..11fe508 100644
+index 411b762..ca77d3e 100644
 --- a/src/video_core/renderer_opengl/gl_shader_manager.cpp
 +++ b/src/video_core/renderer_opengl/gl_shader_manager.cpp
 @@ -3,12 +3,15 @@
@@ -7335,8 +7644,8 @@ index 411b762..11fe508 100644
 +        ++RedLoad::frame.stages;
 +        const auto ms = elapsed / 1000;
 +        if (ms >= 8) {
-+            LOG_INFO(Render_OpenGL, "RED3 compile_link stage={} ms={}",
-+                     type == GL_VERTEX_SHADER ? "VS" : type == GL_FRAGMENT_SHADER ? "FS" : "GS", ms);
++            LOG_INFO(Render_OpenGL, "RED3 compile_link stage={} ms={} us={} tid={}",
++                     type == GL_VERTEX_SHADER ? "VS" : type == GL_FRAGMENT_SHADER ? "FS" : "GS", ms, elapsed, RedLoad::ThreadID());
 +        }
      }
  
@@ -7830,417 +8139,6 @@ index 411b762..11fe508 100644
  }
  
  } // namespace OpenGL
-diff --git a/src/video_core/renderer_opengl/red_preload.h b/src/video_core/renderer_opengl/red_preload.h
-new file mode 100644
-index 0000000..7af1cd6
---- /dev/null
-+++ b/src/video_core/renderer_opengl/red_preload.h
-@@ -0,0 +1,43 @@
-+// SPDX-License-Identifier: GPL-2.0-or-later
-+#pragma once
-+
-+#include <algorithm>
-+#include <cstddef>
-+#include <string>
-+#include <unordered_map>
-+
-+namespace OpenGL::Preload {
-+
-+// Context creation costs more than a small tail of individual jobs. Keep the
-+// caller's current context for a single job and for strict-context frontends.
-+constexpr std::size_t WorkerCount(std::size_t jobs, unsigned cores, bool strict) {
-+    if (jobs == 0) {
-+        return 0;
-+    }
-+    return strict ? 1 : std::min<std::size_t>({jobs, std::max(cores, 1u), 8});
-+}
-+
-+// Local to one stage type, title, driver and shader manager. Owners outlive
-+// this lookup. The full generated source must match, even on hash collisions.
-+class SourceIndex {
-+public:
-+    explicit SourceIndex(std::size_t limit = 16 * 1024 * 1024) : remaining(limit) {}
-+
-+    unsigned Find(const std::string& code) const {
-+        const auto it = programs.find(code);
-+        return it == programs.end() ? 0 : it->second;
-+    }
-+
-+    void Remember(const std::string& code, unsigned handle) {
-+        if (handle && !code.empty() && code.size() <= remaining &&
-+            programs.try_emplace(code, handle).second) {
-+            remaining -= code.size();
-+        }
-+    }
-+
-+private:
-+    std::size_t remaining;
-+    std::unordered_map<std::string, unsigned> programs;
-+};
-+
-+} // namespace OpenGL::Preload
-diff --git a/src/common/red_buffer_stats.h b/src/common/red_buffer_stats.h
-new file mode 100644
-index 0000000..9c49fea
---- /dev/null
-+++ b/src/common/red_buffer_stats.h
-@@ -0,0 +1,158 @@
-+// SPDX-License-Identifier: GPL-2.0-or-later
-+#pragma once
-+
-+#include <array>
-+#include <cstdint>
-+#include <string>
-+#include "common/logging/log.h"
-+#include "common/red_load_stats.h"
-+
-+namespace RedLoad {
-+// Durations are CPU wall time inside GL, including any driver waits. They
-+// are not GPU execution times. Aggregate normal calls without heap or I/O.
-+enum class Stream { Vertex, Index, Uniform, Lut, Lighting, Screen, Count };
-+enum class Op {
-+    Create,
-+    Bind,
-+    Range,
-+    Storage,
-+    Allocate,
-+    Map,
-+    Flush,
-+    Unmap,
-+    SubData,
-+    Fence,
-+    Wait,
-+    DeleteSync,
-+    Reserve,
-+    Commit,
-+    Draw,
-+    Release,
-+    Count
-+};
-+inline constexpr std::array streams{"vertex", "index", "uniform", "lut", "lighting", "screen"};
-+inline constexpr std::array operations{
-+    "create",  "bind",  "range", "storage",     "data",    "map",    "flush", "unmap",
-+    "subdata", "fence", "wait",  "delete_sync", "reserve", "commit", "draw",  "release"};
-+static_assert(streams.size() == static_cast<unsigned>(Stream::Count));
-+static_assert(operations.size() == static_cast<unsigned>(Op::Count));
-+
-+struct Timing {
-+    std::int64_t total{}, worst{}, calls{}, slow{}, bytes{}, wraps{}, last_offset{}, max_offset{};
-+    unsigned flags{};
-+};
-+struct Period {
-+    std::array<std::array<Timing, operations.size()>, streams.size()> times{};
-+    Clock::time_point start{};
-+    std::int64_t frames{}, worst_us{}, over100{}, over250{}, over500{}, shader_us{}, stages{};
-+    std::array<std::int64_t, 512> frame_times{};
-+    unsigned messages{};
-+    bool active{};
-+};
-+inline thread_local Period period{};
-+
-+class BufferTimer {
-+public:
-+    BufferTimer(Stream stream_, Op op_, std::int64_t offset_ = 0, std::int64_t size_ = 0,
-+                unsigned flags_ = 0, bool wrap_ = false)
-+        : stream{static_cast<unsigned>(stream_)}, op{static_cast<unsigned>(op_)}, offset{offset_},
-+          size{size_}, flags{flags_}, wrap{wrap_}, start{Clock::now()} {}
-+    ~BufferTimer() {
-+        const auto ns =
-+            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
-+        auto& t = period.times[stream][op];
-+        if (!period.active) {
-+            period.start = start;
-+            period.active = true;
-+        }
-+        ++t.calls;
-+        t.bytes += size;
-+        t.flags |= flags;
-+        t.wraps += wrap;
-+        t.last_offset = offset;
-+        if (ns > t.worst)
-+            t.max_offset = offset;
-+        t.total += ns;
-+        if (ns > t.worst)
-+            t.worst = ns;
-+        // Reserve/commit include GL calls timed below. Do not double count.
-+        if (op == static_cast<unsigned>(Op::Reserve) || op == static_cast<unsigned>(Op::Commit) ||
-+            op == static_cast<unsigned>(Op::Draw)) {
-+            if (ns >= 1000000)
-+                ++t.slow;
-+            if (op != static_cast<unsigned>(Op::Draw))
-+                return;
-+        } else {
-+            frame.buffer_ns += ns;
-+            if (ns > frame.max_buffer_ns)
-+                frame.max_buffer_ns = ns;
-+            if (ns >= 1000000)
-+                ++t.slow;
-+        }
-+        if (ns >= 1000000 && (period.messages++ < 16 || ns >= 50000000)) [[unlikely]] {
-+            LOG_INFO(Render_OpenGL,
-+                     "RED4 op stream={} call={} ns={} offset={} bytes={} flags={} wrap={} tid={} "
-+                     "stages={} shader_us={}",
-+                     streams[stream], operations[op], ns, offset, size, flags, wrap, ThreadID(),
-+                     frame.stages, frame.shader_us);
-+        }
-+    }
-+
-+private:
-+    unsigned stream, op;
-+    std::int64_t offset, size;
-+    unsigned flags;
-+    bool wrap;
-+    Clock::time_point start;
-+};
-+
-+inline void ReportBuffers(bool final = false, std::int64_t frame_us = 0) {
-+    if (!period.active)
-+        return;
-+    const auto elapsed = Micros(Clock::now() - period.start);
-+    if (!final) {
-+        period.frame_times[period.frames++] = frame_us;
-+        period.stages += frame.stages;
-+        period.shader_us += frame.shader_us;
-+        if (frame_us > period.worst_us)
-+            period.worst_us = frame_us;
-+        period.over250 += frame_us > 250000;
-+        period.over100 += frame_us > 100000;
-+        period.over500 += frame_us > 500000;
-+        if (elapsed < 2000000 && period.frames < 512)
-+            return;
-+    }
-+    if (period.frames) {
-+        // Batch actual measured frame times so the report can compute global
-+        // percentiles without averaging percentiles from short windows.
-+        for (std::int64_t base = 0; base < period.frames; base += 96) {
-+            std::string samples;
-+            samples.reserve(800);
-+            for (auto i = base; i < period.frames && i < base + 96; ++i) {
-+                if (i != base)
-+                    samples.push_back(',');
-+                samples += std::to_string(period.frame_times[i]);
-+            }
-+            LOG_INFO(Render_OpenGL, "RED4 frames_us={}", samples);
-+        }
-+        LOG_INFO(Render_OpenGL,
-+                 "RED4 window tid={} us={} frames={} max_us={} gt100={} gt250={} gt500={} "
-+                 "stages={} shader_us={}",
-+                 ThreadID(), elapsed, period.frames, period.worst_us, period.over100,
-+                 period.over250, period.over500, period.stages, period.shader_us);
-+    }
-+    for (unsigned i = 0; i < streams.size(); ++i) {
-+        for (unsigned j = 0; j < operations.size(); ++j) {
-+            const auto& t = period.times[i][j];
-+            if (!t.calls)
-+                continue;
-+            LOG_INFO(Render_OpenGL,
-+                     "RED4 stats stream={} call={} count={} sum_ns={} max_ns={} ge1ms={} bytes={} "
-+                     "flags={} wraps={} last_offset={} max_offset={} tid={}",
-+                     streams[i], operations[j], t.calls, t.total, t.worst, t.slow, t.bytes, t.flags,
-+                     t.wraps, t.last_offset, t.max_offset, ThreadID());
-+        }
-+    }
-+    period = {};
-+}
-+} // namespace RedLoad
-diff --git a/src/common/red_load_stats.h b/src/common/red_load_stats.h
-index c7edf9a..30727cd 100644
---- a/src/common/red_load_stats.h
-+++ b/src/common/red_load_stats.h
-@@ -3,7 +3,21 @@
- #include <chrono>
- #include <cstdint>
- 
-+#ifdef _WIN32
-+extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
-+#else
-+#include <functional>
-+#include <thread>
-+#endif
-+
- namespace RedLoad {
-+inline auto ThreadID() {
-+#ifdef _WIN32
-+    return ::GetCurrentThreadId();
-+#else
-+    return std::hash<std::thread::id>{}(std::this_thread::get_id());
-+#endif
-+}
- using Clock = std::chrono::steady_clock;
- 
- // No per-draw logging, file access, lock or cross-thread accumulation. Numbers
-@@ -14,6 +28,8 @@ struct Frame {
-     std::int64_t shader_us{};
-     std::int64_t rom_us{};
-     std::int64_t cache_us{};
-+    std::int64_t buffer_ns{};
-+    std::int64_t max_buffer_ns{};
-     unsigned stages{};
- };
- inline thread_local Frame frame{};
-diff --git a/src/core/perf_stats.cpp b/src/core/perf_stats.cpp
-index 8a39637..84071da 100644
---- a/src/core/perf_stats.cpp
-+++ b/src/core/perf_stats.cpp
-@@ -12,6 +12,7 @@
- #include <fmt/chrono.h>
- #include <fmt/format.h>
- #include "common/red_load_stats.h"
-+#include "common/red_buffer_stats.h"
- #include "common/logging/log.h"
- #include "common/file_util.h"
- #include "common/settings.h"
-@@ -106,7 +107,13 @@ void PerfStats::EndSystemFrame() {
-                        "compile_link_us={} rom_us={} cache_write_us={}",
-                  RedLoad::Micros(frame_time), work.gpu_us, work.swap_us, work.stages,
-                  work.shader_us, work.rom_us, work.cache_us);
-+        if (RedLoad::period.active) {
-+            LOG_INFO(Core, "RED4 frame us={} buffer_ns={} max_ns={} stages={} shader_us={}",
-+                     RedLoad::Micros(frame_time), work.buffer_ns, work.max_buffer_ns,
-+                     work.stages, work.shader_us);
-+        }
-     }
-+    RedLoad::ReportBuffers(false, RedLoad::Micros(frame_time));
-     if (current_index < perf_history.size()) {
-         perf_history[current_index++] =
-             std::chrono::duration<double, std::milli>(frame_time).count();
-diff --git a/src/video_core/renderer_opengl/gl_rasterizer.cpp b/src/video_core/renderer_opengl/gl_rasterizer.cpp
-index 4cc7777..04d25f5 100644
---- a/src/video_core/renderer_opengl/gl_rasterizer.cpp
-+++ b/src/video_core/renderer_opengl/gl_rasterizer.cpp
-@@ -2,6 +2,7 @@
- // Licensed under GPLv3 or any later version
- // Refer to the LICENSE.txt file included.
- 
-+#include "common/red_buffer_stats.h"
- #include "common/alignment.h"
- #include "common/assert.h"
- #include "common/literals.h"
-@@ -91,7 +92,7 @@ RasterizerOpenGL::RasterizerOpenGL(Memory::MemorySystem& memory, Pica::PicaCore&
-       uniform_buffer{driver, GL_UNIFORM_BUFFER, UNIFORM_BUFFER_SIZE},
-       index_buffer{driver, GL_ELEMENT_ARRAY_BUFFER, INDEX_BUFFER_SIZE},
-       texture_buffer{driver, GL_TEXTURE_BUFFER, TextureBufferSize(driver, false)},
--      texture_lf_buffer{driver, GL_TEXTURE_BUFFER, TextureBufferSize(driver, true)} {
-+      texture_lf_buffer{driver, GL_TEXTURE_BUFFER, TextureBufferSize(driver, true), false, true} {
- 
-     // Clipping plane 0 is always enabled for PICA fixed clip plane z <= 0
-     state.clip_distance[0] = true;
-@@ -161,7 +162,10 @@ RasterizerOpenGL::RasterizerOpenGL(Memory::MemorySystem& memory, Pica::PicaCore&
-     // Bind index buffer for hardware shader path
-     state.draw.vertex_array = hw_vao.handle;
-     state.Apply();
--    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, index_buffer.GetHandle());
-+    {
-+        RedLoad::BufferTimer timer(RedLoad::Stream::Index, RedLoad::Op::Bind);
-+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, index_buffer.GetHandle());
-+    }
- 
-     glEnable(GL_BLEND);
- 
-@@ -536,6 +540,7 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
-         std::memcpy(buffer_ptr, index_data, index_buffer_size);
-         index_buffer.Unmap(index_buffer_size);
- 
-+        RedLoad::BufferTimer draw_timer(RedLoad::Stream::Vertex, RedLoad::Op::Draw);
-         glDrawRangeElementsBaseVertex(primitive_mode, vertex_array_info.vs_input_index_min,
-                                       vertex_array_info.vs_input_index_max,
-                                       regs.pipeline.num_vertices,
-@@ -543,6 +548,7 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
-                                       reinterpret_cast<const void*>(buffer_offset),
-                                       -static_cast<GLint>(vertex_array_info.vs_input_index_min));
-     } else {
-+        RedLoad::BufferTimer draw_timer(RedLoad::Stream::Vertex, RedLoad::Op::Draw);
-         glDrawArrays(primitive_mode, 0, regs.pipeline.num_vertices);
-     }
-     return true;
-@@ -661,6 +667,7 @@ bool RasterizerOpenGL::Draw(bool accelerate, bool is_indexed) {
-             std::memcpy(vbo, vertex_batch.data() + base_vertex, vertex_size);
-             vertex_buffer.Unmap(vertex_size);
- 
-+            RedLoad::BufferTimer draw_timer(RedLoad::Stream::Vertex, RedLoad::Op::Draw);
-             glDrawArrays(GL_TRIANGLES, static_cast<GLint>(offset / sizeof(HardwareVertex)),
-                          static_cast<GLsizei>(vertices));
-         }
-@@ -931,7 +938,10 @@ void RasterizerOpenGL::SyncAndUploadLUTsLF() {
-     }
- 
-     std::size_t bytes_used = 0;
--    glBindBuffer(GL_TEXTURE_BUFFER, texture_lf_buffer.GetHandle());
-+    {
-+        RedLoad::BufferTimer timer(RedLoad::Stream::Lighting, RedLoad::Op::Bind);
-+        glBindBuffer(GL_TEXTURE_BUFFER, texture_lf_buffer.GetHandle());
-+    }
-     const auto [buffer, offset, invalidate] =
-         texture_lf_buffer.Map(max_size, sizeof(Common::Vec4f));
- 
-@@ -982,7 +992,10 @@ void RasterizerOpenGL::SyncAndUploadLUTs() {
-     }
- 
-     std::size_t bytes_used = 0;
--    glBindBuffer(GL_TEXTURE_BUFFER, texture_buffer.GetHandle());
-+    {
-+        RedLoad::BufferTimer timer(RedLoad::Stream::Lut, RedLoad::Op::Bind);
-+        glBindBuffer(GL_TEXTURE_BUFFER, texture_buffer.GetHandle());
-+    }
-     const auto [buffer, offset, invalidate] = texture_buffer.Map(max_size, sizeof(Common::Vec4f));
- 
-     if (invalidate) {
-@@ -1064,16 +1077,22 @@ void RasterizerOpenGL::UploadUniforms(bool accelerate_draw) {
- 
-     if (vs_data_dirty || invalidate) {
-         std::memcpy(uniforms + used_bytes, &vs_data, sizeof(vs_data));
--        glBindBufferRange(GL_UNIFORM_BUFFER, UniformBindings::VSData, uniform_buffer.GetHandle(),
--                          offset + used_bytes, sizeof(vs_data));
-+        {
-+            RedLoad::BufferTimer timer(RedLoad::Stream::Uniform, RedLoad::Op::Range, offset + used_bytes, sizeof(vs_data));
-+            glBindBufferRange(GL_UNIFORM_BUFFER, UniformBindings::VSData, uniform_buffer.GetHandle(),
-+                              offset + used_bytes, sizeof(vs_data));
-+        }
-         vs_data_dirty = false;
-         used_bytes += uniform_size_aligned_vs;
-     }
- 
-     if (fs_data_dirty || invalidate) {
-         std::memcpy(uniforms + used_bytes, &fs_data, sizeof(fs_data));
--        glBindBufferRange(GL_UNIFORM_BUFFER, UniformBindings::FSData, uniform_buffer.GetHandle(),
--                          offset + used_bytes, sizeof(fs_data));
-+        {
-+            RedLoad::BufferTimer timer(RedLoad::Stream::Uniform, RedLoad::Op::Range, offset + used_bytes, sizeof(fs_data));
-+            glBindBufferRange(GL_UNIFORM_BUFFER, UniformBindings::FSData, uniform_buffer.GetHandle(),
-+                              offset + used_bytes, sizeof(fs_data));
-+        }
-         fs_data_dirty = false;
-         used_bytes += uniform_size_aligned_fs;
-     }
-@@ -1082,8 +1101,11 @@ void RasterizerOpenGL::UploadUniforms(bool accelerate_draw) {
-         VSPicaUniformData vs_uniforms;
-         vs_uniforms.SetFromRegs(pica.vs_setup);
-         std::memcpy(uniforms + used_bytes, &vs_uniforms, sizeof(vs_uniforms));
--        glBindBufferRange(GL_UNIFORM_BUFFER, UniformBindings::VSPicaData,
--                          uniform_buffer.GetHandle(), offset + used_bytes, sizeof(vs_uniforms));
-+        {
-+            RedLoad::BufferTimer timer(RedLoad::Stream::Uniform, RedLoad::Op::Range, offset + used_bytes, sizeof(vs_uniforms));
-+            glBindBufferRange(GL_UNIFORM_BUFFER, UniformBindings::VSPicaData,
-+                              uniform_buffer.GetHandle(), offset + used_bytes, sizeof(vs_uniforms));
-+        }
-         pica.vs_setup.uniforms_dirty = false;
-         used_bytes += uniform_size_aligned_vs_pica;
-     }
-diff --git a/src/video_core/renderer_opengl/gl_shader_manager.cpp b/src/video_core/renderer_opengl/gl_shader_manager.cpp
-index 11fe508..ca77d3e 100644
---- a/src/video_core/renderer_opengl/gl_shader_manager.cpp
-+++ b/src/video_core/renderer_opengl/gl_shader_manager.cpp
-@@ -134,8 +134,8 @@ public:
-         ++RedLoad::frame.stages;
-         const auto ms = elapsed / 1000;
-         if (ms >= 8) {
--            LOG_INFO(Render_OpenGL, "RED3 compile_link stage={} ms={}",
--                     type == GL_VERTEX_SHADER ? "VS" : type == GL_FRAGMENT_SHADER ? "FS" : "GS", ms);
-+            LOG_INFO(Render_OpenGL, "RED3 compile_link stage={} ms={} us={} tid={}",
-+                     type == GL_VERTEX_SHADER ? "VS" : type == GL_FRAGMENT_SHADER ? "FS" : "GS", ms, elapsed, RedLoad::ThreadID());
-         }
-     }
- 
 diff --git a/src/video_core/renderer_opengl/gl_state.cpp b/src/video_core/renderer_opengl/gl_state.cpp
 index 4f41499..3cb61f9 100644
 --- a/src/video_core/renderer_opengl/gl_state.cpp
@@ -8275,7 +8173,7 @@ index 4f41499..3cb61f9 100644
  
      // Shader program
 diff --git a/src/video_core/renderer_opengl/gl_stream_buffer.cpp b/src/video_core/renderer_opengl/gl_stream_buffer.cpp
-index aac24a4..92c9620 100644
+index aac24a4..1aed4fb 100644
 --- a/src/video_core/renderer_opengl/gl_stream_buffer.cpp
 +++ b/src/video_core/renderer_opengl/gl_stream_buffer.cpp
 @@ -2,6 +2,8 @@
@@ -8287,7 +8185,7 @@ index aac24a4..92c9620 100644
  #include "common/alignment.h"
  #include "common/assert.h"
  #include "common/microprofile.h"
-@@ -12,37 +14,124 @@ MICROPROFILE_DEFINE(OpenGL_StreamBuffer, "OpenGL", "Stream Buffer Orphaning",
+@@ -12,37 +14,137 @@ MICROPROFILE_DEFINE(OpenGL_StreamBuffer, "OpenGL", "Stream Buffer Orphaning",
                      MP_RGB(128, 128, 192));
  
  namespace OpenGL {
@@ -8295,7 +8193,12 @@ index aac24a4..92c9620 100644
 +using RedLoad::BufferTimer;
 +using RedLoad::Op;
 +using RedLoad::Stream;
-+
+ 
+-OGLStreamBuffer::OGLStreamBuffer(Driver& driver, GLenum target, GLsizeiptr size,
+-                                 bool prefer_coherent)
+-    : gl_target(target), buffer_size(size) {
+-    gl_buffer.Create();
+-    glBindBuffer(gl_target, gl_buffer.handle);
 +Stream Label(GLenum target, bool lighting) {
 +    if (target == GL_ARRAY_BUFFER)
 +        return Stream::Vertex;
@@ -8306,38 +8209,16 @@ index aac24a4..92c9620 100644
 +    return lighting ? Stream::Lighting : Stream::Lut;
 +}
  
--OGLStreamBuffer::OGLStreamBuffer(Driver& driver, GLenum target, GLsizeiptr size,
--                                 bool prefer_coherent)
--    : gl_target(target), buffer_size(size) {
--    gl_buffer.Create();
--    glBindBuffer(gl_target, gl_buffer.handle);
+-    GLsizeiptr allocate_size = size;
+-    if (driver.HasBug(DriverBug::VertexArrayOutOfBound) && target == GL_ARRAY_BUFFER) {
+-        allocate_size *= 2;
+-    }
 +GLintptr Aligned(GLintptr pos, GLintptr alignment) {
 +    return alignment > 0 ? static_cast<GLintptr>(Common::AlignUp<std::size_t>(pos, alignment))
 +                         : pos;
 +}
 +} // namespace
  
--    GLsizeiptr allocate_size = size;
--    if (driver.HasBug(DriverBug::VertexArrayOutOfBound) && target == GL_ARRAY_BUFFER) {
--        allocate_size *= 2;
-+OGLStreamBuffer::OGLStreamBuffer(Driver& driver, GLenum target, GLsizeiptr size,
-+                                 bool prefer_coherent, bool lighting)
-+    : stream{Label(target, lighting)}, region_size{size}, gl_target{target}, buffer_size{size} {
-+    const auto* env = std::getenv("RED_GL_BUFFERS");
-+    const std::string_view mode = env ? env : "base";
-+    const bool storage = GLAD_GL_ARB_buffer_storage;
-+    // One variable at a time. Leave UBO, indices and both LUT streams at native size.
-+    const bool vertex = target == GL_ARRAY_BUFFER;
-+    const bool ring = vertex && (mode == "ring32" || mode == "ring64");
-+    unsigned factor = !vertex                              ? 1
-+                      : (mode == "ring64" || mode == "64") ? 4
-+                      : (mode == "ring32" || mode == "32") ? 2
-+                                                           : 1;
-+    if (ring && (!storage || !glFenceSync || !glClientWaitSync || !glDeleteSync)) {
-+        LOG_INFO(Render_OpenGL, "RED4 fallback stream=vertex reason=capability");
-+        factor = 1;
-     }
--
 -    if (GLAD_GL_ARB_buffer_storage) {
 -        persistent = true;
 -        coherent = prefer_coherent;
@@ -8348,8 +8229,38 @@ index aac24a4..92c9620 100644
 -            gl_target, 0, buffer_size, flags | (coherent ? 0 : GL_MAP_FLUSH_EXPLICIT_BIT)));
 -    } else {
 -        glBufferData(gl_target, allocate_size, nullptr, GL_STREAM_DRAW);
++OGLStreamBuffer::OGLStreamBuffer(Driver& driver, GLenum target, GLsizeiptr size,
++                                 bool prefer_coherent, bool lighting)
++    : stream{Label(target, lighting)}, region_size{size}, gl_target{target}, buffer_size{size} {
++    const auto* env = std::getenv("RED_GL_BUFFERS");
++    const std::string_view mode = env ? env : "all2";
++    const bool storage = GLAD_GL_ARB_buffer_storage;
++    // Keep ring32 as the vertex-only control. Each stream owns its fences.
++    const bool vertex = target == GL_ARRAY_BUFFER;
++    const bool all = mode == "all2";
++    const bool ring = all || (vertex && (mode == "ring32" || mode == "ring64"));
++    unsigned factor = 1;
++    if (all || (vertex && (mode == "ring32" || mode == "32"))) {
++        factor = 2;
++    } else if (vertex && (mode == "ring64" || mode == "64")) {
++        factor = 4;
++    }
++    bool supported = storage && glFenceSync && glClientWaitSync && glDeleteSync;
++    if (all && target == GL_TEXTURE_BUFFER) {
++        // Both LUTs expose an RG32F view. A valid offset must fit that view
++        // even when the last entry resides at the end of the second region.
++        GLint texels = 0;
++        glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &texels);
++        supported = supported && texels > 0 && size * factor <= GLsizeiptr(texels) * 8 &&
++                    (lighting || !driver.HasBug(DriverBug::SlowTextureBufferWithBigSize));
++    }
++    if (ring && !supported) {
++        LOG_INFO(Render_OpenGL, "RED4 fallback stream={} reason=capability",
++                 RedLoad::streams[static_cast<unsigned>(stream)]);
++        factor = 1;
++    }
 +    if (vertex) {
-+        LOG_INFO(Render_OpenGL, "RED4 build=4.1 base=2127.1.1 tid={} version={} vendor={} gpu={}",
++        LOG_INFO(Render_OpenGL, "RED4 build=4.2 base=2127.1.1 tid={} version={} vendor={} gpu={}",
 +                 RedLoad::ThreadID(), reinterpret_cast<const char*>(glGetString(GL_VERSION)),
 +                 reinterpret_cast<const char*>(glGetString(GL_VENDOR)),
 +                 reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
@@ -8433,7 +8344,7 @@ index aac24a4..92c9620 100644
  }
  
  GLuint OGLStreamBuffer::GetHandle() const {
-@@ -53,49 +142,102 @@ GLsizeiptr OGLStreamBuffer::GetSize() const {
+@@ -53,49 +155,102 @@ GLsizeiptr OGLStreamBuffer::GetSize() const {
      return buffer_size;
  }
  
@@ -8601,6 +8512,55 @@ index 8b3e29f..2b50fa2 100644
      OGLBuffer gl_buffer;
      GLenum gl_target;
  
+diff --git a/src/video_core/renderer_opengl/red_preload.h b/src/video_core/renderer_opengl/red_preload.h
+new file mode 100644
+index 0000000..7af1cd6
+--- /dev/null
++++ b/src/video_core/renderer_opengl/red_preload.h
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <string>
++#include <unordered_map>
++
++namespace OpenGL::Preload {
++
++// Context creation costs more than a small tail of individual jobs. Keep the
++// caller's current context for a single job and for strict-context frontends.
++constexpr std::size_t WorkerCount(std::size_t jobs, unsigned cores, bool strict) {
++    if (jobs == 0) {
++        return 0;
++    }
++    return strict ? 1 : std::min<std::size_t>({jobs, std::max(cores, 1u), 8});
++}
++
++// Local to one stage type, title, driver and shader manager. Owners outlive
++// this lookup. The full generated source must match, even on hash collisions.
++class SourceIndex {
++public:
++    explicit SourceIndex(std::size_t limit = 16 * 1024 * 1024) : remaining(limit) {}
++
++    unsigned Find(const std::string& code) const {
++        const auto it = programs.find(code);
++        return it == programs.end() ? 0 : it->second;
++    }
++
++    void Remember(const std::string& code, unsigned handle) {
++        if (handle && !code.empty() && code.size() <= remaining &&
++            programs.try_emplace(code, handle).second) {
++            remaining -= code.size();
++        }
++    }
++
++private:
++    std::size_t remaining;
++    std::unordered_map<std::string, unsigned> programs;
++};
++
++} // namespace OpenGL::Preload
 diff --git a/src/video_core/renderer_opengl/renderer_opengl.cpp b/src/video_core/renderer_opengl/renderer_opengl.cpp
 index 8244a83..8956137 100644
 --- a/src/video_core/renderer_opengl/renderer_opengl.cpp
