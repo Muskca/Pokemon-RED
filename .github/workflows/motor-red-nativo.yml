@@ -46,8 +46,10 @@ jobs:
           test_native.exe
       - name: Configurar CMake
         shell: pwsh
+        env:
+          CXXFLAGS: /utf-8 /EHsc
         run: |
-          cmake -S motor-src -B build-red -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=/utf-8 -DENABLE_FFMPEG=OFF -DENABLE_QT_UPDATE_CHECKER=OFF -DENABLE_QT_TRANSLATION=OFF -DENABLE_DISCORD_RPC=OFF -DENABLE_LTO=OFF -DENABLE_TESTS=OFF -DENABLE_WEB_SERVICE=OFF -DCITRA_WARNINGS_AS_ERRORS=OFF
+          cmake -S motor-src -B build-red -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_FFMPEG=OFF -DENABLE_QT_UPDATE_CHECKER=OFF -DENABLE_QT_TRANSLATION=OFF -DENABLE_DISCORD_RPC=OFF -DENABLE_LTO=OFF -DENABLE_TESTS=OFF -DENABLE_WEB_SERVICE=OFF -DCITRA_WARNINGS_AS_ERRORS=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Compilar y empaquetar el emulador
         shell: pwsh
