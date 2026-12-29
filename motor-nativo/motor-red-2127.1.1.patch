@@ -6780,3 +6780,1102 @@ index 2337bcc..370adf5 100644
      }
  }
  
+diff --git a/red-tests/preload.cpp b/red-tests/preload.cpp
+new file mode 100644
+index 0000000..691b709
+--- /dev/null
++++ b/red-tests/preload.cpp
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include <cassert>
++#include <chrono>
++#include <iostream>
++#include <thread>
++#include "common/red_load_stats.h"
++#include "video_core/renderer_opengl/red_preload.h"
++
++using OpenGL::Preload::SourceIndex;
++using OpenGL::Preload::WorkerCount;
++static_assert(WorkerCount(0, 32, false) == 0);
++static_assert(WorkerCount(0, 2, true) == 0);
++static_assert(WorkerCount(1, 32, false) == 1);
++static_assert(WorkerCount(555, 32, true) == 1);
++static_assert(WorkerCount(2, 32, false) == 2);
++static_assert(WorkerCount(3, 0, false) == 1);
++static_assert(WorkerCount(555, 32, false) == 8);
++static_assert(WorkerCount(555, 4, false) == 4);
++
++int main() {
++    SourceIndex index(8);
++    assert(index.Find("frag") == 0);
++    index.Remember("frag", 0);
++    index.Remember("frag", 12);
++    index.Remember("frag", 13);
++    index.Remember("Frag", 14);
++    index.Remember("other", 15);
++    assert(index.Find("frag") == 12);
++    assert(index.Find("Frag") == 14);
++    assert(index.Find("other") == 0);
++    assert(SourceIndex{}.Find("frag") == 0);
++    RedLoad::frame.stages = 3;
++    std::thread worker([] {
++        assert(RedLoad::frame.stages == 0);
++        ++RedLoad::frame.stages;
++    });
++    worker.join();
++    assert(RedLoad::frame.stages == 3);
++    assert(RedLoad::Micros(std::chrono::milliseconds(50)) == 50000);
++    std::cout << "RED3 OK: worker limits, exact source reuse, budget, isolated frame counters\n";
++}
+diff --git a/src/common/red_load_stats.h b/src/common/red_load_stats.h
+new file mode 100644
+index 0000000..c7edf9a
+--- /dev/null
++++ b/src/common/red_load_stats.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <chrono>
++#include <cstdint>
++
++namespace RedLoad {
++using Clock = std::chrono::steady_clock;
++
++// No per-draw logging, file access, lock or cross-thread accumulation. Numbers
++// describe time spent on this thread, not GPU timestamps. Subsets overlap.
++struct Frame {
++    std::int64_t gpu_us{};
++    std::int64_t swap_us{};
++    std::int64_t shader_us{};
++    std::int64_t rom_us{};
++    std::int64_t cache_us{};
++    unsigned stages{};
++};
++inline thread_local Frame frame{};
++
++template <typename Duration>
++inline auto Micros(Duration duration) {
++    return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
++}
++} // namespace RedLoad
+diff --git a/src/core/file_sys/romfs_reader.cpp b/src/core/file_sys/romfs_reader.cpp
+index 40297f9..8822f0a 100644
+--- a/src/core/file_sys/romfs_reader.cpp
++++ b/src/core/file_sys/romfs_reader.cpp
+@@ -6,6 +6,7 @@
+ #include <vector>
+ #include <cryptopp/aes.h>
+ #include <cryptopp/modes.h>
++#include "common/red_load_stats.h"
+ #include "common/archives.h"
+ #include "common/logging/log.h"
+ #include "core/file_sys/archive_artic.h"
+@@ -23,12 +24,22 @@ std::size_t DirectRomFSReader::ReadFile(std::size_t offset, std::size_t length,
+     if (length == 0)
+         return 0; // Crypto++ does not like zero size buffer
+ 
++    const auto read_page = [&](u8* dst, std::size_t bytes, std::size_t pos) {
++        const auto begin = RedLoad::Clock::now();
++        const auto count = file->ReadAtBytes(dst, bytes, pos);
++        const auto us = RedLoad::Micros(RedLoad::Clock::now() - begin);
++        RedLoad::frame.rom_us += us;
++        if (us >= 20000) {
++            LOG_INFO(Service_FS, "RED3 rom_read us={} bytes={}", us, count);
++        }
++        return count;
++    };
+     const auto segments = BreakupRead(offset, length);
+     std::size_t read_progress = 0;
+ 
+     // Skip cache if the read is too big
+     if (segments.size() == 1 && segments[0].second > cache_line_size) {
+-        length = file->ReadAtBytes(buffer, length, offset);
++        length = read_page(buffer, length, offset);
+         LOG_TRACE(Service_FS, "RomFS Cache SKIP: offset={}, length={}", offset, length);
+         return length;
+     }
+@@ -42,7 +53,7 @@ std::size_t DirectRomFSReader::ReadFile(std::size_t offset, std::size_t length,
+         auto cache_entry = cache.request(page);
+         if (!cache_entry.first) {
+             // If not found, read from disk and cache the data
+-            read_size = file->ReadAtBytes(cache_entry.second.data(), read_size, page);
++            read_size = read_page(cache_entry.second.data(), read_size, page);
+             LOG_TRACE(Service_FS, "RomFS Cache MISS: page={}, length={}, into={}", page, seg.second,
+                       (seg.first - page));
+         } else {
+diff --git a/src/core/perf_stats.cpp b/src/core/perf_stats.cpp
+index 422dd07..8a39637 100644
+--- a/src/core/perf_stats.cpp
++++ b/src/core/perf_stats.cpp
+@@ -11,6 +11,8 @@
+ #include <thread>
+ #include <fmt/chrono.h>
+ #include <fmt/format.h>
++#include "common/red_load_stats.h"
++#include "common/logging/log.h"
+ #include "common/file_util.h"
+ #include "common/settings.h"
+ #include "core/core_timing.h"
+@@ -71,7 +73,9 @@ void PerfStats::BeginGPUProcessing() {
+ }
+ 
+ void PerfStats::EndGPUProcessing() {
+-    accumulated_gpu_time += (Clock::now() - start_gpu_time);
++    const auto elapsed = Clock::now() - start_gpu_time;
++    accumulated_gpu_time += elapsed;
++    RedLoad::frame.gpu_us += RedLoad::Micros(elapsed);
+ }
+ 
+ void PerfStats::StartSwap() {
+@@ -79,12 +83,15 @@ void PerfStats::StartSwap() {
+ }
+ 
+ void PerfStats::EndSwap() {
+-    accumulated_swap_time += (Clock::now() - start_swap_time);
++    const auto elapsed = Clock::now() - start_swap_time;
++    accumulated_swap_time += elapsed;
++    RedLoad::frame.swap_us += RedLoad::Micros(elapsed);
+ }
+ 
+ void PerfStats::BeginSystemFrame() {
+     std::scoped_lock lock{object_mutex};
+ 
++    RedLoad::frame = {};
+     frame_begin = Clock::now();
+ }
+ 
+@@ -93,6 +100,13 @@ void PerfStats::EndSystemFrame() {
+ 
+     auto frame_end = Clock::now();
+     const auto frame_time = frame_end - frame_begin;
++    if (frame_time >= 50ms) {
++        const auto& work = RedLoad::frame;
++        LOG_INFO(Core, "RED3 slow_frame us={} gpu_commands_us={} swap_us={} stages={} "
++                       "compile_link_us={} rom_us={} cache_write_us={}",
++                 RedLoad::Micros(frame_time), work.gpu_us, work.swap_us, work.stages,
++                 work.shader_us, work.rom_us, work.cache_us);
++    }
+     if (current_index < perf_history.size()) {
+         perf_history[current_index++] =
+             std::chrono::duration<double, std::milli>(frame_time).count();
+diff --git a/src/video_core/renderer_base.cpp b/src/video_core/renderer_base.cpp
+index ae9f38d..79ec63d 100644
+--- a/src/video_core/renderer_base.cpp
++++ b/src/video_core/renderer_base.cpp
+@@ -2,6 +2,8 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include "common/red_load_stats.h"
++#include "common/logging/log.h"
+ #include "common/settings.h"
+ #include "core/core.h"
+ #include "core/frontend/emu_window.h"
+@@ -59,7 +61,12 @@ void RendererBase::EndFrame() {
+     if (game_frames != limited_game_frames) {
+         limited_game_frames = game_frames;
+         if (Settings::values.use_limit_frames_ahead_of_gpu.GetValue()) {
++            const auto begin = RedLoad::Clock::now();
+             LimitFramesAheadOfGpu();
++            const auto wait_us = RedLoad::Micros(RedLoad::Clock::now() - begin);
++            if (wait_us >= 20000) {
++                LOG_INFO(Render, "RED3 gpu_wait us={}", wait_us);
++            }
+         }
+     }
+ 
+diff --git a/src/video_core/renderer_opengl/gl_shader_disk_cache.cpp b/src/video_core/renderer_opengl/gl_shader_disk_cache.cpp
+index 3dae1fd..092e977 100644
+--- a/src/video_core/renderer_opengl/gl_shader_disk_cache.cpp
++++ b/src/video_core/renderer_opengl/gl_shader_disk_cache.cpp
+@@ -6,9 +6,11 @@
+ // Licensed under GPLv2 or any later version
+ // Refer to the misc/licenses/gplv2.txt file included.
+ 
++#include <chrono>
+ #include <cstring>
+ #include <fmt/format.h>
+ 
++#include "common/red_load_stats.h"
+ #include "common/common_paths.h"
+ #include "common/common_types.h"
+ #include "common/file_util.h"
+@@ -16,6 +18,7 @@
+ #include "common/scm_rev.h"
+ #include "common/settings.h"
+ #include "common/zstd_compression.h"
++#include "video_core/pica/shader_setup.h"
+ #include "video_core/renderer_opengl/gl_shader_disk_cache.h"
+ 
+ namespace OpenGL {
+@@ -59,7 +62,9 @@ bool ShaderDiskCacheRaw::Load(FileUtil::IOFile& file) {
+         return false;
+     }
+ 
+-    if (file.ReadArray(config.reg_array.data(), reg_array_len) != reg_array_len) {
++    if ((program_type != ProgramType::VS && program_type != ProgramType::FS) ||
++        reg_array_len != config.reg_array.size() ||
++        file.ReadArray(config.reg_array.data(), reg_array_len) != reg_array_len) {
+         return false;
+     }
+ 
+@@ -69,6 +74,9 @@ bool ShaderDiskCacheRaw::Load(FileUtil::IOFile& file) {
+         if (file.ReadBytes(&code_len, sizeof(u64)) != sizeof(u64)) {
+             return false;
+         }
++        if (code_len != Pica::MAX_PROGRAM_CODE_LENGTH + Pica::MAX_SWIZZLE_DATA_LENGTH) {
++            return false;
++        }
+         program_code.resize(code_len);
+         if (file.ReadArray(program_code.data(), code_len) != code_len) {
+             return false;
+@@ -116,14 +124,15 @@ std::optional<std::vector<ShaderDiskCacheRaw>> ShaderDiskCache::LoadTransferable
+         !has_title_id) {
+         return std::nullopt;
+     }
+-    tried_to_load = true;
+-
+-    if (transferable_file.GetSize() == 0) {
++    // Snapshot the end once. GetSize seeks to EOF and back on every call.
++    const auto end = transferable_file.GetSize();
++    if (!end || !transferable_file.Seek(0, SEEK_SET)) {
+         LOG_INFO(Render_OpenGL, "No transferable shader cache found for game with title id={}",
+                  GetTitleID());
+         return std::nullopt;
+     }
+ 
++    tried_to_load = true;
+     u32 version{};
+     if (transferable_file.ReadBytes(&version, sizeof(version)) != sizeof(version)) {
+         LOG_ERROR(Render_OpenGL,
+@@ -139,6 +148,7 @@ std::optional<std::vector<ShaderDiskCacheRaw>> ShaderDiskCache::LoadTransferable
+         return std::nullopt;
+     }
+     if (version > NativeVersion) {
++        tried_to_load = false;
+         LOG_WARNING(Render_OpenGL, "Transferable shader cache was generated with a newer version "
+                                    "of the emulator - skipping");
+         return std::nullopt;
+@@ -146,7 +156,7 @@ std::optional<std::vector<ShaderDiskCacheRaw>> ShaderDiskCache::LoadTransferable
+ 
+     // Version is valid, load the shaders
+     std::vector<ShaderDiskCacheRaw> raws;
+-    while (transferable_file.Tell() < transferable_file.GetSize()) {
++    while (transferable_file.Tell() < end) {
+         TransferableEntryKind kind{};
+         if (transferable_file.ReadBytes(&kind, sizeof(u32)) != sizeof(u32)) {
+             LOG_ERROR(Render_OpenGL, "Failed to read transferable file - removing");
+@@ -162,8 +172,9 @@ std::optional<std::vector<ShaderDiskCacheRaw>> ShaderDiskCache::LoadTransferable
+                 InvalidateAll();
+                 return std::nullopt;
+             }
+-            transferable.emplace(entry.GetUniqueIdentifier(), ShaderDiskCacheRaw{});
+-            raws.push_back(std::move(entry));
++            if (transferable.emplace(entry.GetUniqueIdentifier()).second) {
++                raws.push_back(std::move(entry));
++            }
+             break;
+         }
+         default:
+@@ -189,7 +200,7 @@ ShaderDiskCache::LoadPrecompiled(bool compressed) {
+         return {};
+     }
+ 
+-    const auto result = LoadPrecompiledFile(precompiled_file, compressed);
++    auto result = LoadPrecompiledFile(precompiled_file, compressed);
+     if (!result) {
+         LOG_INFO(Render_OpenGL,
+                  "Failed to load precompiled cache for game with title id={} - removing",
+@@ -197,26 +208,26 @@ ShaderDiskCache::LoadPrecompiled(bool compressed) {
+         InvalidatePrecompiled();
+         return {};
+     }
+-    return *result;
++    return std::move(*result);
+ }
+ 
+ std::optional<std::pair<std::unordered_map<u64, ShaderDiskCacheDecompiled>, ShaderDumpsMap>>
+ ShaderDiskCache::LoadPrecompiledFile(FileUtil::IOFile& file, bool compressed) {
+     // Read compressed file from disk and decompress to virtual precompiled cache file
+     std::vector<u8> precompiled_file(file.GetSize());
+-    file.ReadBytes(precompiled_file.data(), precompiled_file.size());
++    if (!file.Seek(0, SEEK_SET) ||
++        file.ReadBytes(precompiled_file.data(), precompiled_file.size()) != precompiled_file.size()) {
++        return std::nullopt;
++    }
+     if (compressed) {
+-        const std::vector<u8> decompressed =
+-            Common::Compression::DecompressDataZSTD(precompiled_file);
+-        if (decompressed.empty()) {
++        decompressed_precompiled_cache = Common::Compression::DecompressDataZSTD(precompiled_file);
++        if (decompressed_precompiled_cache.empty()) {
+             LOG_ERROR(Render_OpenGL, "Could not decompress precompiled shader cache.");
+             return std::nullopt;
+         }
+-        SaveArrayToPrecompiled(decompressed.data(), decompressed.size());
+     } else {
+-        SaveArrayToPrecompiled(precompiled_file.data(), precompiled_file.size());
++        decompressed_precompiled_cache = std::move(precompiled_file);
+     }
+-
+     decompressed_precompiled_cache_offset = 0;
+ 
+     ShaderCacheVersionHash file_hash{};
+@@ -266,12 +277,15 @@ ShaderDiskCache::LoadPrecompiledFile(FileUtil::IOFile& file, bool compressed) {
+                 return std::nullopt;
+             }
+ 
++            if (binary_length > RemainingBytes()) {
++                return std::nullopt;
++            }
+             dump.binary.resize(binary_length);
+             if (!LoadArrayFromPrecompiled(dump.binary.data(), dump.binary.size())) {
+                 return std::nullopt;
+             }
+ 
+-            dumps.insert({unique_identifier, dump});
++            dumps.try_emplace(unique_identifier, std::move(dump));
+             break;
+         }
+         default:
+@@ -282,18 +296,18 @@ ShaderDiskCache::LoadPrecompiledFile(FileUtil::IOFile& file, bool compressed) {
+     LOG_INFO(Render_OpenGL,
+              "Found a precompiled disk cache with {} decompiled entries and {} binary entries",
+              decompiled.size(), dumps.size());
+-    return {{decompiled, dumps}};
++    return std::make_pair(std::move(decompiled), std::move(dumps));
+ }
+ 
+ std::optional<ShaderDiskCacheDecompiled> ShaderDiskCache::LoadDecompiledEntry() {
+ 
+-    bool sanitize_mul;
+-    if (!LoadObjectFromPrecompiled(sanitize_mul)) {
++    u8 sanitize_mul{};
++    if (!LoadObjectFromPrecompiled(sanitize_mul) || sanitize_mul > 1) {
+         return std::nullopt;
+     }
+ 
+     u32 code_size{};
+-    if (!LoadObjectFromPrecompiled(code_size)) {
++    if (!LoadObjectFromPrecompiled(code_size) || code_size > RemainingBytes()) {
+         return std::nullopt;
+     }
+ 
+@@ -337,6 +351,7 @@ bool ShaderDiskCache::SaveDecompiledToCache(u64 unique_identifier, const std::st
+ }
+ 
+ void ShaderDiskCache::InvalidateAll() {
++    transferable.clear();
+     transferable_file.Close();
+     if (!FileUtil::Delete(GetTransferablePath())) {
+         LOG_ERROR(Render_OpenGL, "Failed to invalidate transferable file={}",
+@@ -349,7 +364,7 @@ void ShaderDiskCache::InvalidateAll() {
+ 
+ void ShaderDiskCache::InvalidatePrecompiled() {
+     // Clear virtual precompiled cache file
+-    decompressed_precompiled_cache.resize(0);
++    ReleasePreloadBuffer();
+ 
+     precompiled_file.Close();
+     if (!FileUtil::Delete(GetPrecompiledPath())) {
+@@ -368,14 +383,21 @@ void ShaderDiskCache::SaveRaw(const ShaderDiskCacheRaw& entry) {
+         return;
+     }
+ 
++    const auto start = std::chrono::steady_clock::now();
+     if (transferable_file.WriteObject(TransferableEntryKind::Raw) != 1 ||
+         !entry.Save(transferable_file)) {
+         LOG_ERROR(Render_OpenGL, "Failed to save raw transferable cache entry - removing");
+         InvalidateAll();
+         return;
+     }
+-    transferable.insert({id, entry});
++    transferable.insert(id);
+     transferable_file.Flush();
++    const auto elapsed = std::chrono::steady_clock::now() - start;
++    RedLoad::frame.cache_us += RedLoad::Micros(elapsed);
++    if (elapsed >= std::chrono::milliseconds(8)) {
++        LOG_INFO(Render_OpenGL, "RED3 cache_write ms={}",
++                 std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
++    }
+ }
+ 
+ void ShaderDiskCache::SaveDecompiled(u64 unique_identifier, const std::string& code,
+diff --git a/src/video_core/renderer_opengl/gl_shader_disk_cache.h b/src/video_core/renderer_opengl/gl_shader_disk_cache.h
+index 1443fe1..7fc5e4a 100644
+--- a/src/video_core/renderer_opengl/gl_shader_disk_cache.h
++++ b/src/video_core/renderer_opengl/gl_shader_disk_cache.h
+@@ -11,6 +11,7 @@
+ #include <optional>
+ #include <string>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <vector>
+ #include <glad/glad.h>
+ 
+@@ -44,7 +45,6 @@ public:
+     explicit ShaderDiskCacheRaw(u64 unique_identifier, ProgramType program_type,
+                                 RawShaderConfig config, ProgramCode program_code);
+     ShaderDiskCacheRaw() = default;
+-    ~ShaderDiskCacheRaw() = default;
+ 
+     bool Load(FileUtil::IOFile& file);
+ 
+@@ -117,6 +117,12 @@ public:
+     /// Serializes virtual precompiled shader cache file to real file
+     void SaveVirtualPrecompiledFile();
+ 
++    // The draw path only appends raw records. Drop the boot-only scratch buffer.
++    void ReleasePreloadBuffer() {
++        std::vector<u8>().swap(decompressed_precompiled_cache);
++        decompressed_precompiled_cache_offset = 0;
++    }
++
+     /// Get current game's title id as u64
+     u64 GetProgramID() const;
+ 
+@@ -173,15 +179,21 @@ private:
+ 
+     template <typename T>
+     bool SaveArrayToPrecompiled(const T* data, std::size_t length) {
++        if (length == 0) {
++            return true;
++        }
+         const u8* data_view = reinterpret_cast<const u8*>(data);
+-        decompressed_precompiled_cache.insert(decompressed_precompiled_cache.end(), &data_view[0],
+-                                              &data_view[length * sizeof(T)]);
++        decompressed_precompiled_cache.insert(decompressed_precompiled_cache.end(), data_view,
++                                              data_view + length * sizeof(T));
+         decompressed_precompiled_cache_offset += length * sizeof(T);
+         return true;
+     }
+ 
+     template <typename T>
+     bool LoadArrayFromPrecompiled(T* data, std::size_t length) {
++        if (length > RemainingBytes() / sizeof(T)) {
++            return false;
++        }
+         u8* data_view = reinterpret_cast<u8*>(data);
+         std::copy_n(decompressed_precompiled_cache.data() + decompressed_precompiled_cache_offset,
+                     length * sizeof(T), data_view);
+@@ -204,6 +216,10 @@ private:
+         return LoadArrayFromPrecompiled(&object, 1);
+     }
+ 
++    std::size_t RemainingBytes() const {
++        return decompressed_precompiled_cache.size() - decompressed_precompiled_cache_offset;
++    }
++
+     // Stores whole precompiled cache which will be read from or saved to the precompiled cache
+     // file
+     std::vector<u8> decompressed_precompiled_cache;
+@@ -211,7 +227,7 @@ private:
+     std::size_t decompressed_precompiled_cache_offset = 0;
+ 
+     // Stored transferable shaders
+-    std::unordered_map<u64, ShaderDiskCacheRaw> transferable;
++    std::unordered_set<u64> transferable;
+ 
+     // The cache has been loaded at boot
+     bool tried_to_load{};
+diff --git a/src/video_core/renderer_opengl/gl_shader_manager.cpp b/src/video_core/renderer_opengl/gl_shader_manager.cpp
+index 411b762..11fe508 100644
+--- a/src/video_core/renderer_opengl/gl_shader_manager.cpp
++++ b/src/video_core/renderer_opengl/gl_shader_manager.cpp
+@@ -3,12 +3,15 @@
+ // Refer to the misc/licenses/gplv2.txt file included.
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <mutex>
+ #include <set>
+ #include <span>
+ #include <thread>
+ #include <unordered_map>
+ #include <variant>
++#include "common/red_load_stats.h"
++#include "common/logging/log.h"
+ #include "common/hash.h"
+ #include "common/settings.h"
+ #include "core/frontend/emu_window.h"
+@@ -18,6 +21,7 @@
+ #include "video_core/renderer_opengl/gl_shader_disk_cache.h"
+ #include "video_core/renderer_opengl/gl_shader_manager.h"
+ #include "video_core/renderer_opengl/gl_state.h"
++#include "video_core/renderer_opengl/red_preload.h"
+ #include "video_core/shader/generator/glsl_fs_shader_gen.h"
+ #include "video_core/shader/generator/glsl_shader_gen.h"
+ #include "video_core/shader/generator/profile.h"
+@@ -27,6 +31,11 @@ using Pica::Shader::FSConfig;
+ 
+ namespace OpenGL {
+ 
++using WarmClock = std::chrono::steady_clock;
++static auto ElapsedMs(WarmClock::time_point start) {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(WarmClock::now() - start).count();
++}
++
+ static u64 GetUniqueIdentifier(const Pica::RegsInternal& regs, const ProgramCode& code) {
+     std::size_t hash = 0;
+     u64 regs_uid =
+@@ -111,6 +120,7 @@ public:
+     }
+ 
+     void Create(const char* source, GLenum type) {
++        const auto start = WarmClock::now();
+         if (shader_or_program.index() == 0) {
+             std::get<OGLShader>(shader_or_program).Create(source, type);
+         } else {
+@@ -119,6 +129,14 @@ public:
+             OGLProgram& program = std::get<OGLProgram>(shader_or_program);
+             program.Create(true, std::array{shader.handle});
+         }
++        const auto elapsed = RedLoad::Micros(WarmClock::now() - start);
++        RedLoad::frame.shader_us += elapsed;
++        ++RedLoad::frame.stages;
++        const auto ms = elapsed / 1000;
++        if (ms >= 8) {
++            LOG_INFO(Render_OpenGL, "RED3 compile_link stage={} ms={}",
++                     type == GL_VERTEX_SHADER ? "VS" : type == GL_FRAGMENT_SHADER ? "FS" : "GS", ms);
++        }
+     }
+ 
+     GLuint GetHandle() const {
+@@ -156,34 +174,56 @@ template <typename KeyConfigType, auto CodeGenerator, GLenum ShaderType>
+ class ShaderCache {
+ public:
+     explicit ShaderCache(bool separable_) : separable{separable_} {}
+-    ~ShaderCache() = default;
+ 
+     template <typename... Args>
+     std::tuple<u64, GLuint, std::optional<std::string>> Get(const KeyConfigType& config,
+                                                             Args&&... args) {
+-        auto [iter, new_shader] = shaders.emplace(config.Hash(), OGLShaderStage{separable});
+-        OGLShaderStage& cached_shader = iter->second;
+-        std::optional<std::string> result{};
+-        if (new_shader) {
+-            result = CodeGenerator(config, args...);
+-            cached_shader.Create(result->c_str(), ShaderType);
++        const u64 key = config.Hash();
++        if (const auto it = handles.find(key); it != handles.end()) {
++            return {key, it->second, std::nullopt};
+         }
+-        return {iter->first, cached_shader.GetHandle(), std::move(result)};
++        auto code = CodeGenerator(config, args...);
++        if (separable) {
++            if (const GLuint existing = sources.Find(code)) {
++                handles.emplace(key, existing);
++                ++reused;
++                return {key, existing, std::nullopt};
++            }
++        }
++        OGLShaderStage stage{separable};
++        stage.Create(code.c_str(), ShaderType);
++        const GLuint handle = stage.GetHandle();
++        Inject(config, code, std::move(stage));
++        ++compiled;
++        return {key, handle, std::move(code)};
+     }
+ 
+-    void Inject(const KeyConfigType& key, OGLProgram&& program) {
++    void Inject(const KeyConfigType& key, const std::string& code, OGLProgram&& program) {
+         OGLShaderStage stage{separable};
+         stage.Inject(std::move(program));
+-        shaders.emplace(key.Hash(), std::move(stage));
++        Inject(key, code, std::move(stage));
+     }
+ 
+-    void Inject(const KeyConfigType& key, OGLShaderStage&& stage) {
+-        shaders.emplace(key.Hash(), std::move(stage));
++    void Inject(const KeyConfigType& key, const std::string& code, OGLShaderStage&& stage) {
++        const auto handle = stage.GetHandle();
++        if (!handle) {
++            return;
++        }
++        owners.push_back(std::move(stage));
++        handles.try_emplace(key.Hash(), handle);
++        if (separable) {
++            sources.Remember(code, handle);
++        }
+     }
+ 
++    std::size_t compiled{};
++    std::size_t reused{};
++
+ private:
+     bool separable;
+-    std::unordered_map<u64, OGLShaderStage> shaders;
++    std::vector<OGLShaderStage> owners;
++    std::unordered_map<u64, GLuint> handles;
++    Preload::SourceIndex sources;
+ };
+ 
+ // This is a cache designed for shaders translated from PICA shaders. The first cache matches the
+@@ -212,7 +252,7 @@ public:
+             }
+ 
+             auto [iter, new_shader] =
+-                shader_cache.emplace(program.Hash(), OGLShaderStage{separable});
++                shader_cache.try_emplace(program.Hash(), separable);
+             OGLShaderStage& cached_shader = iter->second;
+             if (new_shader) {
+                 result = std::move(program);
+@@ -264,7 +304,7 @@ public:
+     explicit Impl(const Driver& driver, u64 title_id, bool separable)
+         : separable(separable), programmable_vertex_shaders(separable),
+           trivial_vertex_shader(driver, separable), fixed_geometry_shaders(separable),
+-          fragment_shaders(separable), disk_cache(title_id, separable) {
++          fragment_shaders(separable), normal_map_shaders(separable), disk_cache(title_id, separable) {
+         if (separable) {
+             pipeline.Create();
+         }
+@@ -325,6 +365,10 @@ public:
+     FixedGeometryShaders fixed_geometry_shaders;
+ 
+     FragmentShaders fragment_shaders;
++    FragmentShaders normal_map_shaders;
++    std::size_t live_vs{};
++    std::size_t warm_gs{};
++    std::optional<ShaderTuple> bound;
+     std::unordered_map<u64, OGLProgram> program_cache;
+     OGLPipeline pipeline;
+     ShaderDiskCache disk_cache;
+@@ -353,7 +397,12 @@ ShaderProgramManager::ShaderProgramManager(Frontend::EmuWindow& emu_window_, con
+       strict_context_required{emu_window.StrictContextRequired()},
+       impl{std::make_unique<Impl>(driver_, title_id, separable)} {}
+ 
+-ShaderProgramManager::~ShaderProgramManager() = default;
++ShaderProgramManager::~ShaderProgramManager() {
++    LOG_INFO(Render_OpenGL, "RED3 session live_vs={} live_fs={} live_gs={} reused_fs={}",
++             impl->live_vs, impl->fragment_shaders.compiled + impl->normal_map_shaders.compiled,
++             impl->fixed_geometry_shaders.compiled - impl->warm_gs,
++             impl->fragment_shaders.reused + impl->normal_map_shaders.reused);
++}
+ 
+ bool ShaderProgramManager::UseProgrammableVertexShader(const Pica::RegsInternal& regs,
+                                                        Pica::ShaderSetup& setup,
+@@ -373,13 +422,17 @@ bool ShaderProgramManager::UseProgrammableVertexShader(const Pica::RegsInternal&
+         auto& disk_cache = impl->disk_cache;
+         const auto& program_code = setup.GetProgramCode();
+         const auto& swizzle_data = setup.GetSwizzleData();
+-        ProgramCode new_program_code{program_code.begin(), program_code.end()};
++        ProgramCode new_program_code;
++        new_program_code.reserve(program_code.size() + swizzle_data.size());
++        new_program_code.insert(new_program_code.end(), program_code.begin(), program_code.end());
+         new_program_code.insert(new_program_code.end(), swizzle_data.begin(), swizzle_data.end());
+         const u64 unique_identifier = GetUniqueIdentifier(regs, new_program_code);
+         const ShaderDiskCacheRaw raw{unique_identifier, ProgramType::VS, regs,
+                                      std::move(new_program_code)};
+         disk_cache.SaveRaw(raw);
+-        disk_cache.SaveDecompiled(unique_identifier, *result, accurate_mul);
++        ++impl->live_vs;
++        // Desktop GL persists the raw record now. The binary and source are
++        // serialized together on the next boot, outside the frame loop.
+     }
+     return true;
+ }
+@@ -409,22 +462,30 @@ void ShaderProgramManager::UseTrivialGeometryShader() {
+ void ShaderProgramManager::UseFragmentShader(const Pica::RegsInternal& regs,
+                                              const Pica::Shader::UserConfig& user) {
+     const FSConfig fs_config{regs};
+-    auto [hash, handle, result] = impl->fragment_shaders.Get(fs_config, user, impl->profile);
++    auto& cache = user.IsCacheable() ? impl->fragment_shaders : impl->normal_map_shaders;
++    auto [hash, handle, result] = cache.Get(fs_config, user, impl->profile);
+     impl->current.fs = handle;
+-    impl->current.fs_hash = hash;
+-    // Save FS to the disk cache if its a new shader
+-    if (result) {
++    impl->current.fs_hash = user.IsCacheable() ? hash : Common::HashCombine(hash, user.raw);
++    // Raw entries contain no custom texture flags.
++    if (result && user.IsCacheable()) {
+         auto& disk_cache = impl->disk_cache;
+         u64 unique_identifier = GetUniqueIdentifier(regs, {});
+         ShaderDiskCacheRaw raw{unique_identifier, ProgramType::FS, regs, {}};
+         disk_cache.SaveRaw(raw);
+-        disk_cache.SaveDecompiled(unique_identifier, *result, false);
+     }
+ }
+ 
+ void ShaderProgramManager::ApplyTo(OpenGLState& state, bool accurate_mul) {
+     if (impl->separable) {
+-        if (driver.HasBug(DriverBug::ShaderStageChangeFreeze)) {
++        const bool reset = driver.HasBug(DriverBug::ShaderStageChangeFreeze);
++        // Stage bindings belong to this pipeline, not to the global GL context.
++        if (!reset && impl->bound && *impl->bound == impl->current) {
++            state.draw.shader_program = 0;
++            state.draw.program_pipeline = impl->pipeline.handle;
++            return;
++        }
++        impl->bound = impl->current;
++        if (reset) {
+             glUseProgramStages(
+                 impl->pipeline.handle,
+                 GL_VERTEX_SHADER_BIT | GL_GEOMETRY_SHADER_BIT | GL_FRAGMENT_SHADER_BIT, 0);
+@@ -456,15 +517,27 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+                                          const VideoCore::DiskResourceLoadCallback& callback,
+                                          bool accurate_mul) {
+     auto& disk_cache = impl->disk_cache;
++    const auto start = WarmClock::now();
+     const auto transferable = disk_cache.LoadTransferable();
+     if (!transferable) {
++        LOG_INFO(Render_OpenGL, "RED3 preload unavailable disk={} hardware={}",
++                 Settings::values.use_disk_shader_cache.GetValue(), Settings::values.use_hw_shader.GetValue());
+         return;
+     }
+     const auto& raws = *transferable;
++    if (raws.empty()) {
++        LOG_INFO(Render_OpenGL, "RED3 preload cold cache, no recorded stages");
++        return;
++    }
+ 
+     // Load uncompressed precompiled file for non-separable shaders.
+     // Precompiled file for separable shaders is compressed.
+     auto [decompiled, dumps] = disk_cache.LoadPrecompiled(impl->separable);
++    const auto read_ms = ElapsedMs(start);
++    struct BootBuffer {
++        ShaderDiskCache& disk;
++        ~BootBuffer() { disk.ReleasePreloadBuffer(); }
++    } release_on_exit{disk_cache};
+ 
+     if (stop_loading) {
+         return;
+@@ -482,18 +555,15 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+         callback(VideoCore::LoadCallbackStage::Decompile, 0, raws.size(), "");
+     }
+     std::vector<std::size_t> load_raws_index;
+-    // Loads both decompiled and precompiled shaders from the cache. If either one is missing for
+-    const auto LoadPrecompiledShader = [&](std::size_t begin, std::size_t end,
+-                                           std::span<const ShaderDiskCacheRaw> raw_cache,
+-                                           const ShaderDecompiledMap& decompiled_map,
+-                                           const ShaderDumpsMap& dump_map) {
+-        for (std::size_t i = begin; i < end; ++i) {
+-            if (stop_loading || compilation_failed) {
++    load_raws_index.reserve(raws.size());
++
++    // Verify all records before any binary rejection can switch to a full rebuild.
++    if (impl->separable) {
++        for (const auto& raw : raws) {
++            if (stop_loading) {
+                 return;
+             }
+-            const auto& raw{raw_cache[i]};
+-            const u64 unique_identifier{raw.GetUniqueIdentifier()};
+-
++            const auto unique_identifier = raw.GetUniqueIdentifier();
+             const u64 calculated_hash =
+                 GetUniqueIdentifier(raw.GetRawShaderConfig(), raw.GetProgramCode());
+             if (unique_identifier != calculated_hash) {
+@@ -504,6 +574,19 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+                 disk_cache.InvalidateAll();
+                 return;
+             }
++        }
++    }
++    // Incomplete records are compiled from the raw data below.
++    const auto LoadPrecompiledShader = [&](std::size_t begin, std::size_t end,
++                                           std::span<const ShaderDiskCacheRaw> raw_cache,
++                                           const ShaderDecompiledMap& decompiled_map,
++                                           const ShaderDumpsMap& dump_map) {
++        for (std::size_t i = begin; i < end; ++i) {
++            if (stop_loading || compilation_failed) {
++                return;
++            }
++            const auto& raw{raw_cache[i]};
++            const u64 unique_identifier{raw.GetUniqueIdentifier()};
+ 
+             const auto dump{dump_map.find(unique_identifier)};
+             const auto decomp{decompiled_map.find(unique_identifier)};
+@@ -514,7 +597,9 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+                 // Only load the vertex shader if its sanitize_mul setting matches
+                 if (raw.GetProgramType() == ProgramType::VS &&
+                     decomp->second.sanitize_mul != accurate_mul) {
+-                    continue;
++                    // Rebuild from transferable data now, not on the first draw.
++                    compilation_failed = true;
++                    return;
+                 }
+ 
+                 // If the shader is dumped, attempt to load it
+@@ -537,7 +622,7 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+                     // TODO: Support UserConfig in disk shader cache
+                     const FSConfig conf(raw.GetRawShaderConfig());
+                     std::scoped_lock lock(mutex);
+-                    impl->fragment_shaders.Inject(conf, std::move(shader));
++                    impl->fragment_shaders.Inject(conf, decomp->second.code, std::move(shader));
+                 } else {
+                     // Unsupported shader type got stored somehow so nuke the cache
+ 
+@@ -551,8 +636,8 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+                 std::scoped_lock lock(mutex);
+                 load_raws_index.push_back(i);
+             }
+-            if (callback) {
+-                callback(VideoCore::LoadCallbackStage::Decompile, i, raw_cache.size(), "");
++            if (callback && ((i + 1) % 32 == 0 || i + 1 == raw_cache.size())) {
++                callback(VideoCore::LoadCallbackStage::Decompile, i + 1, raw_cache.size(), "");
+             }
+         }
+     };
+@@ -568,7 +653,7 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+             const auto decomp{decompiled_map.find(unique_identifier)};
+ 
+             // Only load the program if its sanitize_mul setting matches
+-            if (decomp->second.sanitize_mul != accurate_mul) {
++            if (decomp == decompiled_map.end() || decomp->second.sanitize_mul != accurate_mul) {
+                 continue;
+             }
+ 
+@@ -594,10 +679,17 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+         LoadPrecompiledProgram(decompiled, dumps);
+     }
+ 
++    if (stop_loading) {
++        return;
++    }
+     bool load_all_raws = false;
+     if (compilation_failed) {
+         // Invalidate the precompiled cache if a shader dumped shader was rejected
+         impl->program_cache.clear();
++        // Drop partial imports before rebuilding: stale stages must not win
++        // insertion, or destroy a new handle before glGetProgramBinary.
++        impl->fragment_shaders = FragmentShaders{impl->separable};
++        impl->programmable_vertex_shaders = ProgrammableVertexShaders{impl->separable};
+         disk_cache.InvalidatePrecompiled();
+         dumps.clear();
+         precompiled_cache_altered = true;
+@@ -609,6 +701,27 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+         return;
+     }
+ 
++    // Geometry stages are derived from lit vertex layouts and are not
++    // present in the old transferable file as separate shader records.
++    // Binary data and decoded strings are no longer needed after injection.
++    decompiled.clear();
++    dumps.clear();
++    const ExtraFixedGSConfig geometry_extra{
++        .use_clip_planes = driver.HasClipCullDistance(),
++        .separable_shader = impl->separable,
++    };
++    for (const auto& raw : raws) {
++        if (stop_loading) {
++            return;
++        }
++        const auto& regs = raw.GetRawShaderConfig();
++        if (raw.GetProgramType() == ProgramType::VS && !regs.lighting.disable &&
++            regs.pipeline.use_gs == Pica::PipelineRegs::UseGS::No) {
++            impl->fixed_geometry_shaders.Get(PicaFixedGSConfig{regs}, geometry_extra);
++        }
++    }
++    impl->warm_gs = impl->fixed_geometry_shaders.compiled;
++
+     const std::size_t load_raws_size = load_all_raws ? raws.size() : load_raws_index.size();
+ 
+     if (callback) {
+@@ -618,10 +731,14 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+     compilation_failed = false;
+ 
+     std::size_t built_shaders = 0; // It doesn't have be atomic since it's used behind a mutex
+-    const auto LoadRawSepareble = [&](std::size_t begin, std::size_t end,
+-                                      Frontend::GraphicsContext* context = nullptr) {
++    std::atomic_size_t next_job{0};
++    const auto build = [&](Frontend::GraphicsContext* context) {
+         const auto scope = context->Acquire();
+-        for (std::size_t i = begin; i < end; ++i) {
++        for (;;) {
++            const auto i = next_job.fetch_add(1, std::memory_order_relaxed);
++            if (i >= load_raws_size) {
++                return;
++            }
+             if (stop_loading || compilation_failed) {
+                 return;
+             }
+@@ -631,8 +748,20 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+             const u64 unique_identifier{raw.GetUniqueIdentifier()};
+ 
+             bool sanitize_mul = false;
+-            GLuint handle{0};
+             std::string code;
++            auto store = [&](GLuint handle) {
++                if (handle == 0 || code.empty()) {
++                    LOG_ERROR(Frontend, "Unable to compile shader id={:016x}", unique_identifier);
++                    compilation_failed = true;
++                    return false;
++                }
++                if (!supported_formats.empty()) {
++                    disk_cache.SaveDecompiled(unique_identifier, code, sanitize_mul);
++                    disk_cache.SaveDump(unique_identifier, handle);
++                    precompiled_cache_altered = true;
++                }
++                return true;
++            };
+             // Otherwise decompile and build the shader at boot and save the result to the
+             // precompiled file
+             if (raw.GetProgramType() == ProgramType::VS) {
+@@ -641,9 +770,11 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+                 code = GLSL::GenerateVertexShader(setup, conf, extra);
+                 OGLShaderStage stage{impl->separable};
+                 stage.Create(code.c_str(), GL_VERTEX_SHADER);
+-                handle = stage.GetHandle();
+                 sanitize_mul = accurate_mul;
+                 std::scoped_lock lock(mutex);
++                if (!store(stage.GetHandle())) {
++                    return;
++                }
+                 impl->programmable_vertex_shaders.Inject(conf, code, std::move(stage));
+             } else if (raw.GetProgramType() == ProgramType::FS) {
+                 // TODO: Support UserConfig in disk shader cache
+@@ -651,71 +782,64 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+                 code = GLSL::GenerateFragmentShader(fs_config, {}, impl->profile);
+                 OGLShaderStage stage{impl->separable};
+                 stage.Create(code.c_str(), GL_FRAGMENT_SHADER);
+-                handle = stage.GetHandle();
+                 std::scoped_lock lock(mutex);
+-                impl->fragment_shaders.Inject(fs_config, std::move(stage));
++                if (!store(stage.GetHandle())) {
++                    return;
++                }
++                impl->fragment_shaders.Inject(fs_config, code, std::move(stage));
+             } else {
+                 // Unsupported shader type got stored somehow so nuke the cache
+                 LOG_ERROR(Frontend, "failed to load raw ProgramType {}", raw.GetProgramType());
+                 compilation_failed = true;
+                 return;
+             }
+-            if (handle == 0) {
+-                LOG_ERROR(Frontend, "compilation from raw failed {:x} {:x}",
+-                          raw.GetProgramCode().at(0), raw.GetProgramCode().at(1));
+-                compilation_failed = true;
+-                return;
+-            }
+-
+             std::scoped_lock lock(mutex);
+-            // If this is a new separable shader, add it the precompiled cache
+-            if (!code.empty()) {
+-                disk_cache.SaveDecompiled(unique_identifier, code, sanitize_mul);
+-                disk_cache.SaveDump(unique_identifier, handle);
+-                precompiled_cache_altered = true;
+-            }
+-
+-            if (callback) {
+-                callback(VideoCore::LoadCallbackStage::Build, ++built_shaders, load_raws_size,
++            ++built_shaders;
++            if (callback && (built_shaders % 8 == 0 || built_shaders == load_raws_size)) {
++                callback(VideoCore::LoadCallbackStage::Build, built_shaders, load_raws_size,
+                          "Shader");
+             }
+         }
+     };
+ 
+-    if (!strict_context_required) {
+-        const std::size_t num_workers{std::max(1U, std::thread::hardware_concurrency())};
+-        const std::size_t bucket_size{load_raws_size / num_workers};
+-        std::vector<std::unique_ptr<Frontend::GraphicsContext>> contexts(num_workers);
+-        std::vector<std::thread> threads(num_workers);
+-
++    const auto workers = Preload::WorkerCount(load_raws_size, std::thread::hardware_concurrency(),
++                                              strict_context_required);
++    if (workers > 1) {
++        std::vector<std::unique_ptr<Frontend::GraphicsContext>> contexts;
++        std::vector<std::thread> threads;
++        contexts.reserve(workers);
++        threads.reserve(workers);
+         emu_window.SaveContext();
+-        for (std::size_t i = 0; i < num_workers; ++i) {
+-            const bool is_last_worker = i + 1 == num_workers;
+-            const std::size_t start{bucket_size * i};
+-            const std::size_t end{is_last_worker ? load_raws_size : start + bucket_size};
+-
+-            // On some platforms the shared context has to be created from the GUI thread
+-            contexts[i] = emu_window.CreateSharedContext();
+-            // Release the context, so it can be immediately used by the spawned thread
+-            contexts[i]->DoneCurrent();
+-            threads[i] = std::thread(LoadRawSepareble, start, end, contexts[i].get());
++        for (std::size_t i = 0; i < workers && !stop_loading && next_job < load_raws_size; ++i) {
++            auto context = emu_window.CreateSharedContext();
++            if (!context) {
++                break;
++            }
++            context->DoneCurrent();
++            contexts.push_back(std::move(context));
++            threads.emplace_back(build, contexts.back().get());
+         }
+         for (auto& thread : threads) {
+             thread.join();
+         }
+         emu_window.RestoreContext();
+-    } else {
+-        const auto dummy_context{std::make_unique<Frontend::GraphicsContext>()};
+-        LoadRawSepareble(0, load_raws_size, dummy_context.get());
+     }
+-
+-    if (compilation_failed) {
+-        disk_cache.InvalidateAll();
++    if (next_job < load_raws_size && !stop_loading && !compilation_failed) {
++        Frontend::GraphicsContext current;
++        build(&current);
++    }
++    if (compilation_failed || stop_loading) {
++        LOG_INFO(Render_OpenGL, "RED3 preload incomplete, keeping transferable records");
++        return;
+     }
+ 
+-    if (precompiled_cache_altered) {
++    if (precompiled_cache_altered && !supported_formats.empty()) {
+         disk_cache.SaveVirtualPrecompiledFile();
+     }
++    LOG_INFO(Render_OpenGL,
++             "RED3 preload records={} binary={} built={} geometry={} worker_limit={} read_ms={} ms={}",
++             raws.size(), raws.size() - load_raws_size, built_shaders, impl->warm_gs, workers,
++             read_ms, ElapsedMs(start));
+ }
+ 
+ } // namespace OpenGL
+diff --git a/src/video_core/renderer_opengl/red_preload.h b/src/video_core/renderer_opengl/red_preload.h
+new file mode 100644
+index 0000000..7af1cd6
+--- /dev/null
++++ b/src/video_core/renderer_opengl/red_preload.h
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <string>
++#include <unordered_map>
++
++namespace OpenGL::Preload {
++
++// Context creation costs more than a small tail of individual jobs. Keep the
++// caller's current context for a single job and for strict-context frontends.
++constexpr std::size_t WorkerCount(std::size_t jobs, unsigned cores, bool strict) {
++    if (jobs == 0) {
++        return 0;
++    }
++    return strict ? 1 : std::min<std::size_t>({jobs, std::max(cores, 1u), 8});
++}
++
++// Local to one stage type, title, driver and shader manager. Owners outlive
++// this lookup. The full generated source must match, even on hash collisions.
++class SourceIndex {
++public:
++    explicit SourceIndex(std::size_t limit = 16 * 1024 * 1024) : remaining(limit) {}
++
++    unsigned Find(const std::string& code) const {
++        const auto it = programs.find(code);
++        return it == programs.end() ? 0 : it->second;
++    }
++
++    void Remember(const std::string& code, unsigned handle) {
++        if (handle && !code.empty() && code.size() <= remaining &&
++            programs.try_emplace(code, handle).second) {
++            remaining -= code.size();
++        }
++    }
++
++private:
++    std::size_t remaining;
++    std::unordered_map<std::string, unsigned> programs;
++};
++
++} // namespace OpenGL::Preload
