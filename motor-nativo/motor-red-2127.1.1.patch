@@ -205,10 +205,10 @@ index 0000000..5918732
 +}
 diff --git a/red-tests/test_native.cpp b/red-tests/test_native.cpp
 new file mode 100644
-index 0000000..5a97fed
+index 0000000..fe89a5c
 --- /dev/null
 +++ b/red-tests/test_native.cpp
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,70 @@
 +#include "fixtures.h"
 +int main(){
 + auto g=Identify(0x0004000000055D00ULL);auto r=ram(g.parties[0]);int zone=0;
@@ -253,6 +253,26 @@ index 0000000..5a97fed
 +  }
 +  assert(c.MoveType(85)==-1 && live.party[0].nature==1);
 +  std::cout<<"OK R451 move types XY, ORAS, SM, USUM, missing/invalid IDs and nature\n";
++ }
++ {
++  auto data=mon(0x12340001,650,30);
++  std::array<uint8_t,pk::SLOT> plain{};
++  assert(pk::unseal(data.data(),plain,true));
++  const std::array<int,6> iv{0,1,12,31,5,23},ev{252,1,10,3,44,200};
++  for(int flags=0;flags<4;flags++){
++   U32 bits=U32(flags)<<30;
++   for(int j=0;j<6;j++){
++    bits|=U32(iv[j])<<(5*j);
++    plain[0x1e + j]=uint8_t(ev[j]);
++   }
++   pk::put16(plain.data()+0x74,uint16_t(bits));
++   pk::put16(plain.data()+0x76,uint16_t(bits>>16));
++   pk::put16(plain.data()+6,pk::sum(plain.data()));
++   pk::Mon parsed;
++   assert(pk::parse(plain.data(),parsed)&&parsed.iv==iv&&parsed.ev==ev);
++   assert(parsed.egg==bool(flags&1));
++  }
++  std::cout<<"OK R451 six IV and EV fields, 0/31 boundaries, egg and nickname bits\n";
 + }
 + Bytes z7(0x54*2),zw(4),world(0x10+8);W32(z7,0x1c,6);W32(z7,0x54+0x1c,10);W32(world,8,0x10);W16(world,0x10,0);W16(world,0x12,1);W16(world,0x14,1);W16(world,0x16,0);
 + std::vector<Bytes>wild(22);wild[9]=make7(6);wild[20]=make7(25);auto rom7=fs({{"a/0/7/7",garc({z7,zw})},{"a/0/9/1",garc({mini("WD",{world})})},{"a/0/8/2",garc(wild)}});
@@ -6223,10 +6243,10 @@ index 0000000..608eb0c
 +}
 diff --git a/src/citra_qt/red_web.h b/src/citra_qt/red_web.h
 new file mode 100644
-index 0000000..9231ca1
+index 0000000..e21160a
 --- /dev/null
 +++ b/src/citra_qt/red_web.h
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,186 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "citra_qt/red_game_panel.h"
@@ -6262,14 +6282,18 @@ index 0000000..9231ca1
 +inline QJsonObject SerializeFrame(const LinkedFrame& frame, int gen) {
 +    QJsonArray party, wild;
 +    for (const auto& m : frame.party) {
-+        QJsonArray moveList, stats;
++        QJsonArray moveList, stats, iv, ev;
++        for(int j : {0,1,2,4,5,3}){
++            iv.append(m.iv[j]);
++            ev.append(m.ev[j]);
++        }
 +        for(int j : {0,1,3,4,2}) stats.append(m.stats[j]);
 +        for(int j=0;j<4;++j) if(m.moves[j])
 +            moveList.append(QJsonArray{Labels::Name(labels.moves,m.moves[j]),m.pp[j],m.moves[j],m.moveTypes[j]});
 +        party.append(QJsonArray{m.egg?Txt("Huevo"):QString::fromStdU16String(m.nickname),
 +            m.egg?0:m.species,m.level,m.hp,m.maxhp,Labels::Name(labels.abilities,m.ability),
 +            m.item?Labels::Name(labels.items,m.item):Txt("—"),stats,moveList,
-+            QStringLiteral("%1-%2").arg(m.ec).arg(m.pid),m.form,m.shiny,m.gender,m.species,m.condition,Labels::Name(labels.species,m.species),m.nature,m.ability});
++            QStringLiteral("%1-%2").arg(m.ec).arg(m.pid),m.form,m.shiny,m.gender,m.species,m.condition,Labels::Name(labels.species,m.species),m.nature,m.ability,iv,ev});
 +    }
 +    QString location=frame.catalog_ready?Txt("Detectando ubicación…"):Txt("Sin tabla de zonas");
 +    if(frame.route) {
@@ -6780,10 +6804,10 @@ index 0000000..328205e
 +}
 diff --git a/src/common/red_pk67.h b/src/common/red_pk67.h
 new file mode 100644
-index 0000000..dac7a8a
+index 0000000..8ee169d
 --- /dev/null
 +++ b/src/common/red_pk67.h
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,45 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include <cstdint>
@@ -6808,9 +6832,16 @@ index 0000000..dac7a8a
 + if(encrypted){uint32_t e=u32(src);crypt(d.data()+8,STORED-8,e);crypt(d.data()+STORED,SLOT-STORED,e);std::array<uint8_t,224> t{};memcpy(t.data(),d.data()+8,t.size());auto perm=permutation((e>>13)&31);for(size_t i=0;i<4;i++)memcpy(d.data()+8+i*BLOCK,t.data()+perm[i]*BLOCK,BLOCK);}
 + return sum(d.data())==u16(src+6);
 +}
-+struct Mon {uint32_t ec=0,ot=0,pid=0;int species=0,form=0,level=0,hp=0,maxhp=0,item=0,ability=0;std::array<int,5> stats{};std::array<int,4> moves{},pp{};std::u16string nickname;bool egg=false;int gender=2;bool shiny=false; int condition=0,nature=0;std::array<int,4> moveTypes{-1,-1,-1,-1};};
++struct Mon {uint32_t ec=0,ot=0,pid=0;int species=0,form=0,level=0,hp=0,maxhp=0,item=0,ability=0;std::array<int,5> stats{};std::array<int,4> moves{},pp{};std::u16string nickname;bool egg=false;int gender=2;bool shiny=false; int condition=0,nature=0;std::array<int,6> iv{},ev{};std::array<int,4> moveTypes{-1,-1,-1,-1};};
 +inline bool sane(const std::array<uint8_t,SLOT>&d,Mon&m){
 + const uint8_t*x=d.data();m.ec=u32(x);m.species=u16(x+8);m.item=u16(x+10);m.ot=u32(x+12);m.ability=x[20];m.pid=u32(x+24);m.form=x[29]>>3;m.gender=(x[29]>>1)&3;m.shiny=((m.ot&0xffff)^(m.ot>>16)^(m.pid&0xffff)^(m.pid>>16))<16;m.egg=(u32(x+0x74)&0x40000000)!=0;
++ // PK6/PK7 order: HP, Attack, Defense, Speed, Sp. Attack, Sp. Defense.
++ // The two high bits are egg/nickname flags, not IVs.
++ const auto ivWord=u32(x+0x74);
++ for(unsigned i=0;i<6;i++){
++  m.iv[i]=int((ivWord>>(5*i))&31u);
++  m.ev[i]=x[0x1e + i];
++ }
 + m.nature=x[0x1c];m.condition=x[0xe8];m.level=x[0xec];m.hp=u16(x+0xf0);m.maxhp=u16(x+0xf2);
 + if(m.species<1||m.species>807||m.item>1200||m.ability<1||m.ability>255||x[0x1c]>24||!m.ot||m.level<1||m.level>100||m.maxhp<1||m.maxhp>2000||m.hp>m.maxhp)return false;
 + for(int i=0;i<5;i++){m.stats[i]=u16(x+0xf4+2*i);if(!m.stats[i]||m.stats[i]>2000)return false;}
