@@ -205,10 +205,10 @@ index 0000000..5918732
 +}
 diff --git a/red-tests/test_native.cpp b/red-tests/test_native.cpp
 new file mode 100644
-index 0000000..e8cc594
+index 0000000..5a97fed
 --- /dev/null
 +++ b/red-tests/test_native.cpp
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,50 @@
 +#include "fixtures.h"
 +int main(){
 + auto g=Identify(0x0004000000055D00ULL);auto r=ram(g.parties[0]);int zone=0;
@@ -238,6 +238,21 @@ index 0000000..e8cc594
 +  assert(rows->at(1).held&&rows->at(1).held->empty());
 +  assert(!c.ForZone(0)->at(0).held);
 +  std::cout<<"OK R45 nickname, status, held items, levels, methods, forms, missing data\n";
++ }
++ {
++  std::vector<Bytes> moves(86,Bytes(36));
++  moves[85][0]=17; moves[84][0]=99; moves[83].resize(1);
++  auto bytes=fs({{"a/2/1/2",garc(moves)},{"a/1/8/9",garc({mini("WD",moves)})},
++                 {"a/0/1/1",garc({mini("WD",moves)})}});
++  Catalog table;assert(table.rom.Init(reader(bytes),bytes.size()));
++  for(auto family:{Family::XY,Family::ORAS,Family::SM,Family::USUM}){
++   table.ReadMoveTypes(family);
++   assert(table.MoveType(85)==17 && table.MoveType(1)==0);
++   assert(table.MoveType(0)==-1 && table.MoveType(83)==-1 && table.MoveType(84)==-1);
++   assert(table.MoveType(86)==-1 && table.MoveType(743)==-1);
++  }
++  assert(c.MoveType(85)==-1 && live.party[0].nature==1);
++  std::cout<<"OK R451 move types XY, ORAS, SM, USUM, missing/invalid IDs and nature\n";
 + }
 + Bytes z7(0x54*2),zw(4),world(0x10+8);W32(z7,0x1c,6);W32(z7,0x54+0x1c,10);W32(world,8,0x10);W16(world,0x10,0);W16(world,0x12,1);W16(world,0x14,1);W16(world,0x16,0);
 + std::vector<Bytes>wild(22);wild[9]=make7(6);wild[20]=make7(25);auto rom7=fs({{"a/0/7/7",garc({z7,zw})},{"a/0/9/1",garc({mini("WD",{world})})},{"a/0/8/2",garc(wild)}});
@@ -6208,7 +6223,7 @@ index 0000000..608eb0c
 +}
 diff --git a/src/citra_qt/red_web.h b/src/citra_qt/red_web.h
 new file mode 100644
-index 0000000..3a0287f
+index 0000000..9231ca1
 --- /dev/null
 +++ b/src/citra_qt/red_web.h
 @@ -0,0 +1,182 @@
@@ -6250,11 +6265,11 @@ index 0000000..3a0287f
 +        QJsonArray moveList, stats;
 +        for(int j : {0,1,3,4,2}) stats.append(m.stats[j]);
 +        for(int j=0;j<4;++j) if(m.moves[j])
-+            moveList.append(QJsonArray{Labels::Name(labels.moves,m.moves[j]),m.pp[j]});
++            moveList.append(QJsonArray{Labels::Name(labels.moves,m.moves[j]),m.pp[j],m.moves[j],m.moveTypes[j]});
 +        party.append(QJsonArray{m.egg?Txt("Huevo"):QString::fromStdU16String(m.nickname),
 +            m.egg?0:m.species,m.level,m.hp,m.maxhp,Labels::Name(labels.abilities,m.ability),
 +            m.item?Labels::Name(labels.items,m.item):Txt("—"),stats,moveList,
-+            QStringLiteral("%1-%2").arg(m.ec).arg(m.pid),m.form,m.shiny,m.gender,m.species,m.condition,Labels::Name(labels.species,m.species)});
++            QStringLiteral("%1-%2").arg(m.ec).arg(m.pid),m.form,m.shiny,m.gender,m.species,m.condition,Labels::Name(labels.species,m.species),m.nature,m.ability});
 +    }
 +    QString location=frame.catalog_ready?Txt("Detectando ubicación…"):Txt("Sin tabla de zonas");
 +    if(frame.route) {
@@ -6271,7 +6286,7 @@ index 0000000..3a0287f
 +            }
 +        }
 +    }
-+    return {{Txt("party"),party},{Txt("wild"),wild},{Txt("location"),location},
++    return {{Txt("gen"),gen},{Txt("party"),party},{Txt("wild"),wild},{Txt("location"),location},
 +        {Txt("valid"),frame.valid},{Txt("available"),bool(frame.route&&frame.route->rows)}};
 +}
 +template<class Session> class WebPanel final: public QWidget {
@@ -6538,10 +6553,10 @@ index 0000000..9e73c28
 +}
 diff --git a/src/common/red_native_data.h b/src/common/red_native_data.h
 new file mode 100644
-index 0000000..cd75dac
+index 0000000..328205e
 --- /dev/null
 +++ b/src/common/red_native_data.h
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,221 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Pokemon RED: read-only Pokémon 3DS telemetry and encounter table parser.
 +// RAM layout facts: souldewapp/souldew shared/live/gen67.mjs and addresses.json (GPL-3.0).
@@ -6670,6 +6685,33 @@ index 0000000..cd75dac
 +struct Catalog{
 + // Personal records are read only for species present on the current map.
 + Garc personal;
++ // Cache move types from the loaded cartridge, including randomized types.
++ // The XY GARC has one record per move. ORAS and Gen VII use a WD mini archive.
++ std::array<Byte,743> typesPlusOne{};
++ int MoveType(int id)const{
++  return id>0 && size_t(id)<typesPlusOne.size()?int(typesPlusOne[id])-1:-1;
++ }
++ void ReadMoveTypes(Family family){
++  typesPlusOne.fill(0);
++  Garc archive;
++  const bool xy=family==Family::XY;
++  if(!archive.Init(rom,xy?"a/2/1/2":family==Family::ORAS?"a/1/8/9":"a/0/1/1"))return;
++  if(xy){
++   auto data=Fetch(rom.read,archive.file.off,archive.file.size,2*1024*1024);
++   for(size_t i=1;i<typesPlusOne.size() && i<archive.members.size();++i){
++    const auto f=archive.members[i];
++    if(f.size<6 || f.off<archive.file.off)continue;
++    const auto off=f.off-archive.file.off;
++    if(off>=data.size()||f.size>data.size()-off)continue;
++    if(data[off]<18)typesPlusOne[i]=data[off]+1;
++   }
++  }else{
++   auto data=LZ11(archive.Get(0));
++   auto moves=Mini(data,"WD");
++   for(size_t i=1;i<typesPlusOne.size() && i<moves.size();++i)
++    if(moves[i].size()>=6 && moves[i][0]<18)typesPlusOne[i]=moves[i][0]+1;
++  }
++ }
 + std::optional<std::vector<int>> Items(int species,int form)const{
 +  auto record=[&](size_t index)->Bytes{
 +   if(!personal.valid||index>=personal.members.size()||personal.members[index].size>512)return {};
@@ -6696,6 +6738,7 @@ index 0000000..cd75dac
 + }
 + Game game;RomFS rom;Garc wild;std::vector<Zone> zones;bool ready=false;
 + bool Init(Game g,ReadAt r,U64 size){game=g;if(!game.gen||!rom.Init(std::move(r),size))return false;
++ ReadMoveTypes(g.family);
 + if(g.gen==6){if(!wild.Init(rom,g.family==Family::XY?"a/0/1/2":"a/0/1/3"))return false;size_t tail=g.family==Family::XY?1:2;if(wild.members.size()<=tail)return false;auto raw=LZ11(wild.Get(wild.members.size()-tail));if(raw.empty()||raw.size()%56)return false;
 +  for(size_t i=0;i<raw.size()/56;i++){int place=pk::u16(raw.data()+56*i+0x1c)&0x1ff;zones.push_back({place,i<wild.members.size()-tail?int(i):-1});}
 + }else{Garc zone,world;if(!zone.Init(rom,"a/0/7/7")||!world.Init(rom,"a/0/9/1")||!wild.Init(rom,g.moon?"a/0/8/3":"a/0/8/2"))return false;
@@ -6737,7 +6780,7 @@ index 0000000..cd75dac
 +}
 diff --git a/src/common/red_pk67.h b/src/common/red_pk67.h
 new file mode 100644
-index 0000000..3bcbe04
+index 0000000..dac7a8a
 --- /dev/null
 +++ b/src/common/red_pk67.h
 @@ -0,0 +1,38 @@
@@ -6765,10 +6808,10 @@ index 0000000..3bcbe04
 + if(encrypted){uint32_t e=u32(src);crypt(d.data()+8,STORED-8,e);crypt(d.data()+STORED,SLOT-STORED,e);std::array<uint8_t,224> t{};memcpy(t.data(),d.data()+8,t.size());auto perm=permutation((e>>13)&31);for(size_t i=0;i<4;i++)memcpy(d.data()+8+i*BLOCK,t.data()+perm[i]*BLOCK,BLOCK);}
 + return sum(d.data())==u16(src+6);
 +}
-+struct Mon {uint32_t ec=0,ot=0,pid=0;int species=0,form=0,level=0,hp=0,maxhp=0,item=0,ability=0;std::array<int,5> stats{};std::array<int,4> moves{},pp{};std::u16string nickname;bool egg=false;int gender=2;bool shiny=false; int condition=0;};
++struct Mon {uint32_t ec=0,ot=0,pid=0;int species=0,form=0,level=0,hp=0,maxhp=0,item=0,ability=0;std::array<int,5> stats{};std::array<int,4> moves{},pp{};std::u16string nickname;bool egg=false;int gender=2;bool shiny=false; int condition=0,nature=0;std::array<int,4> moveTypes{-1,-1,-1,-1};};
 +inline bool sane(const std::array<uint8_t,SLOT>&d,Mon&m){
 + const uint8_t*x=d.data();m.ec=u32(x);m.species=u16(x+8);m.item=u16(x+10);m.ot=u32(x+12);m.ability=x[20];m.pid=u32(x+24);m.form=x[29]>>3;m.gender=(x[29]>>1)&3;m.shiny=((m.ot&0xffff)^(m.ot>>16)^(m.pid&0xffff)^(m.pid>>16))<16;m.egg=(u32(x+0x74)&0x40000000)!=0;
-+ m.condition=x[0xe8];m.level=x[0xec];m.hp=u16(x+0xf0);m.maxhp=u16(x+0xf2);
++ m.nature=x[0x1c];m.condition=x[0xe8];m.level=x[0xec];m.hp=u16(x+0xf0);m.maxhp=u16(x+0xf2);
 + if(m.species<1||m.species>807||m.item>1200||m.ability<1||m.ability>255||x[0x1c]>24||!m.ot||m.level<1||m.level>100||m.maxhp<1||m.maxhp>2000||m.hp>m.maxhp)return false;
 + for(int i=0;i<5;i++){m.stats[i]=u16(x+0xf4+2*i);if(!m.stats[i]||m.stats[i]>2000)return false;}
 + for(int i=0;i<4;i++){m.moves[i]=u16(x+0x5a+i*2);m.pp[i]=x[0x62+i];if(m.moves[i]>742||m.pp[i]>64||(!m.moves[i]&&m.pp[i]))return false;}
@@ -6781,10 +6824,10 @@ index 0000000..3bcbe04
 +}
 diff --git a/src/common/red_tracking.h b/src/common/red_tracking.h
 new file mode 100644
-index 0000000..c162136
+index 0000000..bc5db22
 --- /dev/null
 +++ b/src/common/red_tracking.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,74 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "common/red_native_data.h"
@@ -6816,6 +6859,9 @@ index 0000000..c162136
 +        LinkedFrame next;
 +        static_cast<Snapshot&>(next) = std::move(sample);
 +        next.catalog_ready = catalog.ready;
++        for(auto& member:next.party)
++            for(size_t i=0;i<member.moves.size();++i)
++                member.moveTypes[i]=catalog.MoveType(member.moves[i]);
 +        if (!next.valid || next.ambiguous) {
 +            next.party.clear();
 +            next.valid = false;
