@@ -1,0 +1,26 @@
+name: RED 4.5 - Pruebas de arranques
+on:
+  push:
+    branches: [red45-perfiles-equipo]
+    paths: ['arranques/**', '.github/workflows/arranques-red.yml']
+permissions:
+  contents: read
+jobs:
+  perfiles:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: arranques
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.19.8'
+          cache: false
+      - name: Prueba sintética con proceso de ensayo y guardados descartables
+        working-directory: arranques
+        env:
+          GO111MODULE: 'off'
+          CGO_ENABLED: '0'
+        run: go test -v -count=1
