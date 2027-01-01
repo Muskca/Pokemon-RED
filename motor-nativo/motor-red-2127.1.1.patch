@@ -205,10 +205,10 @@ index 0000000..5918732
 +}
 diff --git a/red-tests/test_native.cpp b/red-tests/test_native.cpp
 new file mode 100644
-index 0000000..e35b278
+index 0000000..e8cc594
 --- /dev/null
 +++ b/red-tests/test_native.cpp
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,35 @@
 +#include "fixtures.h"
 +int main(){
 + auto g=Identify(0x0004000000055D00ULL);auto r=ram(g.parties[0]);int zone=0;
@@ -216,6 +216,29 @@ index 0000000..e35b278
 + auto live=ReadLive(g,read,2);assert(live.valid&&live.party.size()==2&&live.party[0].species==6&&live.party[1].species==25&&live.zone==0);zone=1;assert(ReadLive(g,read,2).zone==1);zone=2;assert(ReadLive(g,read,2).zone==-1);auto corrupt=r;corrupt[0]=0;r=corrupt;assert(!ReadLive(g,read,2).valid);std::cout<<"OK guest party validation, pointer order and automatic map changes\n";
 + Bytes zones(112);W16(zones,0x1c,8);W16(zones,56+0x1c,12);auto rom6=fs({{"a/0/1/2",garc({make6(25),make6(6),zones})}});
 + Catalog c;assert(c.Init(g,reader(rom6),rom6.size()));assert(c.zones.size()==2&&c.zones[1].place==12);assert(c.ForZone(0)->at(0).species==25&&c.ForZone(1)->at(0).species==6);assert(!c.ForZone(2));std::cout<<"OK RomFS + GARC + XY encounter extraction and exact zone mapping\n";
++ {
++  auto member=mon(0x12340001,650,70);
++  member[0xe8]^=4;
++  pk::Mon poke;
++  assert(pk::parse(member.data(),poke)&&poke.condition==4&&poke.nickname==u"Te"&&poke.item==17);
++  auto route=make6(25);
++  W16(route,0x34,25);route[0x36]=2;route[0x37]=5;
++  W16(route,0x60,25);route[0x62]=7;route[0x63]=8;
++  W16(route,0x38,25|(1<<11));route[0x3a]=4;route[0x3b]=4;
++  std::vector<Bytes> records(27,Bytes(64));
++  W16(records[25],12,17);W16(records[25],14,17);W16(records[25],16,42);
++  W16(records[25],28,26);records[25][32]=2;
++  auto data=fs({{"a/0/1/2",garc({route,make6(6),zones})},{"a/2/1/8",garc(records)}});
++  Catalog table;assert(table.Init(g,reader(data),data.size()));
++  auto rows=table.ForZone(0);
++  assert(rows&&rows->size()==2);
++  const auto& row=rows->at(0);
++  assert(row.lo==2&&row.hi==8&&row.method=="Hierba/cueva, Flores amarillas");
++  assert(row.held&&*row.held==std::vector<int>({17,42}));
++  assert(rows->at(1).held&&rows->at(1).held->empty());
++  assert(!c.ForZone(0)->at(0).held);
++  std::cout<<"OK R45 nickname, status, held items, levels, methods, forms, missing data\n";
++ }
 + Bytes z7(0x54*2),zw(4),world(0x10+8);W32(z7,0x1c,6);W32(z7,0x54+0x1c,10);W32(world,8,0x10);W16(world,0x10,0);W16(world,0x12,1);W16(world,0x14,1);W16(world,0x16,0);
 + std::vector<Bytes>wild(22);wild[9]=make7(6);wild[20]=make7(25);auto rom7=fs({{"a/0/7/7",garc({z7,zw})},{"a/0/9/1",garc({mini("WD",{world})})},{"a/0/8/2",garc(wild)}});
 + Catalog c7;assert(c7.Init(Identify(0x0004000000164800ULL),reader(rom7),rom7.size()));assert(c7.zones[0].area==1&&c7.zones[1].area==0);assert(c7.ForZone(0)->at(0).species==25&&c7.ForZone(1)->at(0).species==6);assert(c7.ForZone(0)->at(1).species==26);std::cout<<"OK Gen VII zone -> world -> encounter area, day/night tables\n";
@@ -6161,10 +6184,10 @@ index 0000000..608eb0c
 +}
 diff --git a/src/citra_qt/red_web.h b/src/citra_qt/red_web.h
 new file mode 100644
-index 0000000..767c7f3
+index 0000000..23850df
 --- /dev/null
 +++ b/src/citra_qt/red_web.h
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,157 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "citra_qt/red_game_panel.h"
@@ -6184,10 +6207,10 @@ index 0000000..767c7f3
 +        for(int j : {0,1,3,4,2}) stats.append(m.stats[j]);
 +        for(int j=0;j<4;++j) if(m.moves[j])
 +            moveList.append(QJsonArray{Labels::Name(labels.moves,m.moves[j]),m.pp[j]});
-+        party.append(QJsonArray{m.egg?Txt("Huevo"):Labels::Name(labels.species,m.species),
++        party.append(QJsonArray{m.egg?Txt("Huevo"):QString::fromStdU16String(m.nickname),
 +            m.egg?0:m.species,m.level,m.hp,m.maxhp,Labels::Name(labels.abilities,m.ability),
 +            m.item?Labels::Name(labels.items,m.item):Txt("—"),stats,moveList,
-+            QStringLiteral("%1-%2").arg(m.ec).arg(m.pid),m.form,m.shiny,m.gender,m.species});
++            QStringLiteral("%1-%2").arg(m.ec).arg(m.pid),m.form,m.shiny,m.gender,m.species,m.condition,Labels::Name(labels.species,m.species)});
 +    }
 +    QString location=frame.catalog_ready?Txt("Detectando ubicación…"):Txt("Sin tabla de zonas");
 +    if(frame.route) {
@@ -6195,8 +6218,12 @@ index 0000000..767c7f3
 +        if(frame.route->rows) {
 +            size_t i=0;
 +            for(const auto& e:*frame.route->rows) {
++                QStringList held;
++                if(e.held) for(int id:*e.held) held.append(Labels::Name(labels.items,id));
++                const auto itemText=!e.held?Txt("Objeto desconocido"):
++                    held.isEmpty()?Txt("Sin objeto"):held.join(Txt(" / "));
 +                wild.append(QJsonArray{Labels::Name(labels.species,e.species),e.species,
-+                    e.lo,e.hi,Txt(e.method.c_str()),int(frame.team_slots.at(i++)),e.form});
++                    e.lo,e.hi,Txt(e.method.c_str()),int(frame.team_slots.at(i++)),e.form,itemText});
 +            }
 +        }
 +    }
@@ -6462,10 +6489,10 @@ index 0000000..9e73c28
 +}
 diff --git a/src/common/red_native_data.h b/src/common/red_native_data.h
 new file mode 100644
-index 0000000..bca3cd3
+index 0000000..cd75dac
 --- /dev/null
 +++ b/src/common/red_native_data.h
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,193 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Pokemon RED: read-only Pokémon 3DS telemetry and encounter table parser.
 +// RAM layout facts: souldewapp/souldew shared/live/gen67.mjs and addresses.json (GPL-3.0).
@@ -6573,7 +6600,7 @@ index 0000000..bca3cd3
 + }}return dst;
 +}
 +inline std::vector<std::span<const Byte>> Mini(const Bytes& b,std::string_view tag){std::vector<std::span<const Byte>> out;if(b.size()<8||!Tag(b,0,tag))return out;auto n=pk::u16(b.data()+2);if(n>4096||size_t(8)+4*n>b.size())return{};size_t min=8+4*n;for(size_t i=0;i<n;i++){auto start=pk::u32(b.data()+4+4*i),end=pk::u32(b.data()+8+4*i);if(start<min||end<start||end>b.size())return{};out.emplace_back(b.data()+start,end-start);}return out;}
-+struct Encounter {int species=0,form=0,lo=0,hi=0;std::string method; bool operator==(const Encounter&)const=default;};
++struct Encounter {int species=0,form=0,lo=0,hi=0;std::string method; std::optional<std::vector<int>> held{}; bool operator==(const Encounter&)const=default;};
 +inline void Add(std::vector<Encounter>&out,int species,int form,int lo,int hi,std::string_view method,int gen){
 + if(species<1||species>(gen==6?721:807)||lo<1||lo>100||hi<lo||hi>100)return;
 + Encounter e{species,form,lo,hi,std::string(method)};if(std::find(out.begin(),out.end(),e)==out.end())out.push_back(std::move(e));
@@ -6592,6 +6619,32 @@ index 0000000..bca3cd3
 +}
 +struct Zone {int place=-1,area=-1;};
 +struct Catalog{
++ // Personal records are read only for species present on the current map.
++ Garc personal;
++ std::optional<std::vector<int>> Items(int species,int form)const{
++  auto record=[&](size_t index)->Bytes{
++   if(!personal.valid||index>=personal.members.size()||personal.members[index].size>512)return {};
++   auto bytes=personal.Get(index);
++   // A raw record can itself begin with 0x11 (base HP).
++   if(bytes.size()!=0x40 && bytes.size()!=0x50 && bytes.size()!=0x54)bytes=LZ11(std::move(bytes));
++   return bytes;
++  };
++  auto data=record(species);
++  if(data.size()<33)return {};
++  if(form){
++   if(form>=data[32])return {};
++   int first=pk::u16(data.data()+28);
++   if(first) data=record(first+form-1);
++   if(data.size()<33)return {};
++  }
++  std::vector<int> ids;
++  for(int offset:{12,14,16}){
++   int id=pk::u16(data.data()+offset);
++   if(id>1200)return {};
++   if(id && std::find(ids.begin(),ids.end(),id)==ids.end())ids.push_back(id);
++  }
++  return ids;
++ }
 + Game game;RomFS rom;Garc wild;std::vector<Zone> zones;bool ready=false;
 + bool Init(Game g,ReadAt r,U64 size){game=g;if(!game.gen||!rom.Init(std::move(r),size))return false;
 + if(g.gen==6){if(!wild.Init(rom,g.family==Family::XY?"a/0/1/2":"a/0/1/3"))return false;size_t tail=g.family==Family::XY?1:2;if(wild.members.size()<=tail)return false;auto raw=LZ11(wild.Get(wild.members.size()-tail));if(raw.empty()||raw.size()%56)return false;
@@ -6603,6 +6656,7 @@ index 0000000..bca3cd3
 +   auto raw=LZ11(world.Get(wi));auto parts=Mini(raw,"WD");std::map<int,int> map;if(!parts.empty()&&parts[0].size()>=12){auto p=parts[0];size_t off=pk::u32(p.data()+8);if(off<=p.size())for(size_t at=off;at+4<=p.size();at+=4)map[pk::u16(p.data()+at)]=pk::u16(p.data()+at+2);}maps.emplace(wi,std::move(map));
 +  }auto it=maps[wi].find(int(i));if(it!=maps[wi].end()&&U64(it->second)*11+9<wild.members.size())ai=it->second;zones.push_back({place,ai});}
 + }
++ personal.Init(rom,g.family==Family::XY?"a/2/1/8":g.family==Family::ORAS?"a/1/9/5":"a/0/1/7");
 + ready=!zones.empty();return ready;
 + }
 + std::optional<std::vector<Encounter>> ForZone(int zone)const{
@@ -6611,13 +6665,30 @@ index 0000000..bca3cd3
 +  if(!wild.valid || index>=wild.members.size())return {};
 +  if(!wild.members[index].size)return std::vector<Encounter>{};
 +  auto raw=wild.Get(index);if(raw.empty())return {};
-+  auto b=LZ11(std::move(raw));if(b.empty())return{};return game.gen==6?Encounters6(b,game.family):Encounters7(b);
++  auto b=LZ11(std::move(raw));if(b.empty())return{};
++  auto rawRows=game.gen==6?Encounters6(b,game.family):Encounters7(b);
++  std::vector<Encounter> rows;
++  for(auto& e:rawRows){
++   auto it=std::find_if(rows.begin(),rows.end(),[&](const Encounter& v){
++    return e.species==v.species && e.form==v.form;
++   });
++   if(it==rows.end()){
++    e.held=Items(e.species,e.form);
++    rows.push_back(std::move(e));
++   }else{
++    it->lo=std::min(it->lo,e.lo);
++    it->hi=std::max(it->hi,e.hi);
++    if((", "+it->method+", ").find(", "+e.method+", ")==std::string::npos)
++     it->method+=", "+e.method;
++   }
++  }
++  return rows;
 + }
 +};
 +}
 diff --git a/src/common/red_pk67.h b/src/common/red_pk67.h
 new file mode 100644
-index 0000000..7ac2ef8
+index 0000000..3bcbe04
 --- /dev/null
 +++ b/src/common/red_pk67.h
 @@ -0,0 +1,38 @@
@@ -6645,10 +6716,10 @@ index 0000000..7ac2ef8
 + if(encrypted){uint32_t e=u32(src);crypt(d.data()+8,STORED-8,e);crypt(d.data()+STORED,SLOT-STORED,e);std::array<uint8_t,224> t{};memcpy(t.data(),d.data()+8,t.size());auto perm=permutation((e>>13)&31);for(size_t i=0;i<4;i++)memcpy(d.data()+8+i*BLOCK,t.data()+perm[i]*BLOCK,BLOCK);}
 + return sum(d.data())==u16(src+6);
 +}
-+struct Mon {uint32_t ec=0,ot=0,pid=0;int species=0,form=0,level=0,hp=0,maxhp=0,item=0,ability=0;std::array<int,5> stats{};std::array<int,4> moves{},pp{};std::u16string nickname;bool egg=false;int gender=2;bool shiny=false;};
++struct Mon {uint32_t ec=0,ot=0,pid=0;int species=0,form=0,level=0,hp=0,maxhp=0,item=0,ability=0;std::array<int,5> stats{};std::array<int,4> moves{},pp{};std::u16string nickname;bool egg=false;int gender=2;bool shiny=false; int condition=0;};
 +inline bool sane(const std::array<uint8_t,SLOT>&d,Mon&m){
 + const uint8_t*x=d.data();m.ec=u32(x);m.species=u16(x+8);m.item=u16(x+10);m.ot=u32(x+12);m.ability=x[20];m.pid=u32(x+24);m.form=x[29]>>3;m.gender=(x[29]>>1)&3;m.shiny=((m.ot&0xffff)^(m.ot>>16)^(m.pid&0xffff)^(m.pid>>16))<16;m.egg=(u32(x+0x74)&0x40000000)!=0;
-+ m.level=x[0xec];m.hp=u16(x+0xf0);m.maxhp=u16(x+0xf2);
++ m.condition=x[0xe8];m.level=x[0xec];m.hp=u16(x+0xf0);m.maxhp=u16(x+0xf2);
 + if(m.species<1||m.species>807||m.item>1200||m.ability<1||m.ability>255||x[0x1c]>24||!m.ot||m.level<1||m.level>100||m.maxhp<1||m.maxhp>2000||m.hp>m.maxhp)return false;
 + for(int i=0;i<5;i++){m.stats[i]=u16(x+0xf4+2*i);if(!m.stats[i]||m.stats[i]>2000)return false;}
 + for(int i=0;i<4;i++){m.moves[i]=u16(x+0x5a+i*2);m.pp[i]=x[0x62+i];if(m.moves[i]>742||m.pp[i]>64||(!m.moves[i]&&m.pp[i]))return false;}

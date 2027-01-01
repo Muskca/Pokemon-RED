@@ -1,7 +1,7 @@
 name: Motor RED nativo - Windows x64
 on:
   push:
-    branches: [pokelink-lector-html-06]
+    branches: [pokelink-lector-html-06, red45-perfiles-equipo]
     paths: ['motor-nativo/**', '.github/workflows/motor-red-nativo.yml']
   workflow_dispatch:
 permissions:
@@ -97,14 +97,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-FileHash build-red/bundle/PokeLink.exe -Algorithm SHA256 | Format-List | Out-File build-red/bundle/SHA256-motor.txt
           New-Item -ItemType Directory -Path incremental | Out-Null
-          Copy-Item "$dest/PokeLink.exe" incremental/PokeLink-R44.exe
+          Copy-Item "$dest/PokeLink.exe" incremental/PokeLink-R45.exe
           Get-ChildItem $dest -File -Recurse | ForEach-Object {
             $name = [IO.Path]::GetRelativePath((Resolve-Path $dest).Path,$_.FullName).Replace('\','/')
             "$((Get-FileHash -LiteralPath $_.FullName).Hash)  $name"
           } | Set-Content incremental/manifest.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: RED44-exe
+          name: RED45-exe
           path: incremental/
           retention-days: 14
       - uses: actions/upload-artifact@v4
