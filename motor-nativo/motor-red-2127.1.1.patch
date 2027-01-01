@@ -7618,10 +7618,14 @@ index 1443fe1..611ce8e 100644
      // The cache has been loaded at boot
      bool tried_to_load{};
 diff --git a/src/video_core/renderer_opengl/gl_shader_manager.cpp b/src/video_core/renderer_opengl/gl_shader_manager.cpp
-index 411b762..7e9a4df 100644
+index 411b762..af35db5 100644
 --- a/src/video_core/renderer_opengl/gl_shader_manager.cpp
 +++ b/src/video_core/renderer_opengl/gl_shader_manager.cpp
-@@ -1,14 +1,21 @@
+@@ -1,14 +1,25 @@
++#include <condition_variable>
++#include <deque>
++#include <system_error>
++#include "video_core/renderer_opengl/gl_shader_util.h"
 +#include <array>
 +#include <filesystem>
 +#include <fstream>
@@ -7643,7 +7647,7 @@ index 411b762..7e9a4df 100644
  #include "common/hash.h"
  #include "common/settings.h"
  #include "core/frontend/emu_window.h"
-@@ -18,6 +25,7 @@
+@@ -18,6 +29,7 @@
  #include "video_core/renderer_opengl/gl_shader_disk_cache.h"
  #include "video_core/renderer_opengl/gl_shader_manager.h"
  #include "video_core/renderer_opengl/gl_state.h"
@@ -7651,7 +7655,7 @@ index 411b762..7e9a4df 100644
  #include "video_core/shader/generator/glsl_fs_shader_gen.h"
  #include "video_core/shader/generator/glsl_shader_gen.h"
  #include "video_core/shader/generator/profile.h"
-@@ -27,6 +35,11 @@ using Pica::Shader::FSConfig;
+@@ -27,6 +39,11 @@ using Pica::Shader::FSConfig;
  
  namespace OpenGL {
  
@@ -7663,7 +7667,7 @@ index 411b762..7e9a4df 100644
  static u64 GetUniqueIdentifier(const Pica::RegsInternal& regs, const ProgramCode& code) {
      std::size_t hash = 0;
      u64 regs_uid =
-@@ -111,6 +124,7 @@ public:
+@@ -111,6 +128,7 @@ public:
      }
  
      void Create(const char* source, GLenum type) {
@@ -7671,7 +7675,7 @@ index 411b762..7e9a4df 100644
          if (shader_or_program.index() == 0) {
              std::get<OGLShader>(shader_or_program).Create(source, type);
          } else {
-@@ -119,6 +133,14 @@ public:
+@@ -119,6 +137,14 @@ public:
              OGLProgram& program = std::get<OGLProgram>(shader_or_program);
              program.Create(true, std::array{shader.handle});
          }
@@ -7686,7 +7690,7 @@ index 411b762..7e9a4df 100644
      }
  
      GLuint GetHandle() const {
-@@ -156,34 +178,69 @@ template <typename KeyConfigType, auto CodeGenerator, GLenum ShaderType>
+@@ -156,34 +182,78 @@ template <typename KeyConfigType, auto CodeGenerator, GLenum ShaderType>
  class ShaderCache {
  public:
      explicit ShaderCache(bool separable_) : separable{separable_} {}
@@ -7756,6 +7760,15 @@ index 411b762..7e9a4df 100644
 +        const auto it = programs.find(key);
 +        return it == programs.end() ? 0 : it->second;
      }
++    bool Reuse(u64 key, const std::string& code) {
++        if (const GLuint existing=sources.Find(code)) {
++            handles.try_emplace(key,existing);
++            ++reused;
++            return true;
++        }
++        return false;
++    }
++    bool Contains(u64 key) const { return handles.contains(key); }
 +    std::size_t compiled{};
 +    std::size_t reused{};
  
@@ -7769,7 +7782,7 @@ index 411b762..7e9a4df 100644
  };
  
  // This is a cache designed for shaders translated from PICA shaders. The first cache matches the
-@@ -211,13 +268,15 @@ public:
+@@ -211,13 +281,15 @@ public:
                  return {0, 0, std::nullopt};
              }
  
@@ -7786,7 +7799,7 @@ index 411b762..7e9a4df 100644
              shader_map[key_hash] = &cached_shader;
              return {key_hash, cached_shader.GetHandle(), std::move(result)};
          }
-@@ -235,6 +294,7 @@ public:
+@@ -235,6 +307,7 @@ public:
          auto decomp_hash = Common::HashableString(std::move(decomp));
          const auto iter = shader_cache.emplace(decomp_hash.Hash(), std::move(stage)).first;
          OGLShaderStage& cached_shader = iter->second;
@@ -7794,7 +7807,7 @@ index 411b762..7e9a4df 100644
          shader_map.insert_or_assign(key.Hash(), &cached_shader);
      }
  
-@@ -242,9 +302,19 @@ public:
+@@ -242,9 +315,19 @@ public:
          auto decomp_hash = Common::HashableString(std::move(decomp));
          const auto iter = shader_cache.emplace(decomp_hash.Hash(), std::move(stage)).first;
          OGLShaderStage& cached_shader = iter->second;
@@ -7814,10 +7827,310 @@ index 411b762..7e9a4df 100644
  private:
      bool separable;
      std::unordered_map<u64, OGLShaderStage*> shader_map;
-@@ -259,12 +329,126 @@ using FixedGeometryShaders =
+@@ -259,12 +342,426 @@ using FixedGeometryShaders =
  
  using FragmentShaders = ShaderCache<FSConfig, &GLSL::GenerateFragmentShader, GL_FRAGMENT_SHADER>;
  
++// Hybrid desktop GL fragment stage for the unlit 2D texture pipeline.
++// Retain the generator's interface, rounding helpers, samplers and uniform layout.
++static std::string RedGenericSource(const Pica::Shader::Profile& profile) {
++    Pica::RegsInternal regs{};
++    regs.lighting.disable.Assign(1);
++    auto src = GLSL::GenerateFragmentShader(FSConfig{regs}, {}, profile);
++    const auto entry = src.find("void main() {");
++    if (entry == std::string::npos) return {};
++    src.resize(entry);
++    src += R"glsl(
++uniform uvec4 redControl[7];
++vec4 redInput(uint n, vec4 p, vec4 t0, vec4 t1, vec4 t2, vec4 buf, vec4 c, vec4 prev) {
++    if (n==0u) return p;
++    if (n==3u) return t0;
++    if (n==4u) return t1;
++    if (n==5u) return t2;
++    if (n==13u) return buf;
++    if (n==14u) return c;
++    if (n==15u) return prev;
++    return vec4(0.0);
++}
++vec3 redRGB(vec4 v, uint m) {
++    vec3 r=vec3(0.0);
++    switch (m>>1u) {
++    case 0u: r=v.rgb; break;
++    case 1u: r=v.aaa; break;
++    case 2u: r=v.rrr; break;
++    case 4u: r=v.ggg; break;
++    case 6u: r=v.bbb; break;
++    default: return vec3(0.0);
++    }
++    return (m&1u)==0u ? r : vec3(1.0)-r;
++}
++float redA(vec4 v, uint m) {
++    float r=v[((m>>1u)+3u)&3u];
++    return (m&1u)==0u ? r : 1.0-r;
++}
++vec4 redOp(uint op, vec4 x, vec4 y, vec4 z) {
++    switch (op) {
++    case 0u: return x;
++    case 1u: return x*y;
++    case 2u: return x+y;
++    case 3u: return x+y-vec4(0.5);
++    case 4u: return mix(y,x,z);
++    case 5u: return x-y;
++    case 6u:
++    case 7u: return vec4(vec3(dot(x.rgb-vec3(0.5),y.rgb-vec3(0.5))*4.0),0.0);
++    case 8u: return fma(x,y,z);
++    case 9u: return min(x+y,vec4(1.0))*z;
++    default: return vec4(0.0);
++    }
++}
++void main() {
++    uvec4 flags=redControl[6];
++    uint alpha=flags.x&7u, sc=(flags.x>>3u)&3u;
++    bool insideBox=gl_FragCoord.x>=float(scissor_x1) && gl_FragCoord.y>=float(scissor_y1)
++        && gl_FragCoord.x<float(scissor_x2) && gl_FragCoord.y<float(scissor_y2);
++    if (alpha==0u || (sc==3u && !insideBox) || (sc!=0u && sc!=3u && insideBox)) discard;
++    float depth=(-2.0*gl_FragCoord.z+1.0)*depth_scale+depth_offset;
++    if ((flags.x&32u)==0u) depth/=gl_FragCoord.w;
++    vec4 p=byteround(primary_color);
++    vec4 t0=vec4(0.0),t1=vec4(0.0),t2=vec4(0.0);
++    if ((flags.z&8u)!=0u && (flags.y&7u)==0u) t0=sampleTexUnit0();
++    if ((flags.z&16u)!=0u) t1=sampleTexUnit1();
++    if ((flags.z&32u)!=0u) {
++        if ((flags.y&8u)==0u) t2=sampleTexUnit2();
++        else t2=textureLod(tex2,texcoord1,getLod(texcoord1*vec2(textureSize(tex2,0)))+tex_lod_bias[2]);
++    }
++    vec4 buf=vec4(0.0), saved=tev_combiner_buffer_color, prev=vec4(0.0);
++    for (int i=0;i<6;++i) {
++        uvec4 u=redControl[i];
++        if ((flags.w & (1u<<i))==0u) {
++            vec4 v[3];
++            for (int j=0;j<3;++j) {
++                int b=j*4;
++                uint cs=(u.x>>b)&15u, asrc=(u.x>>(16+b))&15u;
++                if (i==0 && cs==15u) cs=(u.x>>8u)&15u;
++                if (i==0 && asrc==15u) asrc=(u.x>>24u)&15u;
++                vec4 x=redInput(cs,p,t0,t1,t2,buf,const_color[i],prev);
++                vec4 y=redInput(asrc,p,t0,t1,t2,buf,const_color[i],prev);
++                v[j]=vec4(redRGB(x,(u.y>>b)&15u),redA(y,(u.y>>(12+b))&7u));
++            }
++            uint rgb=u.z&15u;
++            vec3 r=byteround(clamp(redOp(rgb,v[0],v[1],v[2]).rgb,0.0,1.0));
++            float a=rgb==7u ? r.x : byteround(clamp(redOp((u.z>>16u)&15u,v[0],v[1],v[2]).a,0.0,1.0));
++            prev=clamp(vec4(r*float(u.w&255u),a*float(u.w>>8u)),0.0,1.0);
++        }
++        buf=saved;
++        if (i<4 && (flags.y&(16u<<i))!=0u) saved.rgb=prev.rgb;
++        if (i<4 && (flags.y&(256u<<i))!=0u) saved.a=prev.a;
++    }
++    int a=int(prev.a*255.0);
++    if ((alpha==2u && a!=alphatest_ref) || (alpha==3u && a==alphatest_ref) ||
++        (alpha==4u && a>=alphatest_ref) || (alpha==5u && a>alphatest_ref) ||
++        (alpha==6u && a<=alphatest_ref) || (alpha==7u && a<alphatest_ref)) discard;
++    if (((flags.y>>12u)&7u)==5u) {
++        float idx=((flags.y&32768u)!=0u ? 1.0-depth : depth)*128.0;
++        float k=clamp(floor(idx),0.0,127.0);
++        vec2 lut=texelFetch(texture_buffer_lut_lf,int(k)+fog_lut_offset).rg;
++        prev.rgb=mix(fog_color,prev.rgb,clamp(lut.r+lut.g*(idx-k),0.0,1.0));
++    }
++    gl_FragDepth=depth;
++    color=byteround(prev);
++}
++)glsl";
++    return src;
++}
++
++class RedHybrid {
++    struct Job {
++        FSConfig config;
++        u64 key;
++        std::string source;
++        GLuint program{};
++    };
++    Pica::Shader::Profile profile{};
++    std::unique_ptr<Frontend::GraphicsContext> context;
++    std::mutex mutex;
++    std::condition_variable signal;
++    std::deque<Job> queue, ready;
++    std::set<u64> pending, failed;
++    std::unordered_map<std::string,std::vector<u64>> aliases;
++    std::atomic_bool stop{}, disabled{};
++    std::thread worker;
++    GLint location{-1};
++    std::optional<u64> last;
++    u64 queued{}, adopted{}, draws{}, failures{};
++    std::atomic_uint completed{};
++    std::atomic_ullong worker_ms{};
++
++    static GLuint Compile(const std::string& source) {
++        if (source.empty()) return 0;
++        const GLuint shader=LoadShader(source,GL_FRAGMENT_SHADER,"RED44");
++        if (!shader) return 0;
++        GLint ok{};
++        glGetShaderiv(shader,GL_COMPILE_STATUS,&ok);
++        GLuint program{};
++        if (ok) program=LoadProgram(true,std::array{shader},"RED44");
++        glDeleteShader(shader);
++        if (!program) return 0;
++        glGetProgramiv(program,GL_LINK_STATUS,&ok);
++        if (ok) return program;
++        glDeleteProgram(program);
++        return 0;
++    }
++
++    void Run() {
++        const auto scoped=context->Acquire();
++        if (!glGetString(GL_VERSION) || !glIsProgram(generic)) {
++            disabled=true;
++            return;
++        }
++        for (;;) {
++            std::unique_lock lock(mutex);
++            signal.wait(lock,[this]{return stop.load() || !queue.empty();});
++            if (stop) return;
++            Job j=std::move(queue.front());
++            queue.pop_front();
++            lock.unlock();
++            const auto start=WarmClock::now();
++
++            j.program=Compile(j.source);
++            if (j.program) {
++                // Wait only on this worker's context, never inside the render loop.
++                GLsync fence=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
++                glFlush();
++                GLenum status=GL_WAIT_FAILED;
++                if (fence) {
++                    do {
++                        status=glClientWaitSync(fence,0,2000000);
++                    } while (!stop && status==GL_TIMEOUT_EXPIRED && ElapsedMs(start)<30000);
++                    glDeleteSync(fence);
++                }
++                if (status!=GL_ALREADY_SIGNALED && status!=GL_CONDITION_SATISFIED) {
++                    glDeleteProgram(j.program);
++                    j.program=0;
++                }
++            }
++            worker_ms+=ElapsedMs(start);
++            lock.lock();
++            ready.push_back(std::move(j));
++            ++completed;
++        }
++    }
++
++public:
++    GLuint generic{};
++    void Start(Frontend::EmuWindow& window, const Pica::Shader::Profile& p) {
++        const auto* mode=std::getenv("RED_HYBRID");
++        if (generic || (mode && std::string_view(mode)=="0") || !glProgramUniform4uiv) return;
++        profile=p;
++        const auto start=WarmClock::now();
++        generic=Compile(RedGenericSource(profile));
++        if (!generic) return;
++        location=glGetUniformLocation(generic,"redControl[0]");
++        if (location<0) return;
++        context=window.CreateSharedContext();
++        if (!context) return;
++        glFlush();
++        try {
++            worker=std::thread([this]{Run();});
++        } catch (const std::system_error&) {
++            disabled=true;
++            return;
++        }
++        LOG_INFO(Render_OpenGL,"RED44 hybrid start_ms={}",ElapsedMs(start));
++    }
++    ~RedHybrid() {
++        if (worker.joinable()) {
++            {
++                std::lock_guard lock(mutex);
++                stop=true;
++            }
++            signal.notify_one();
++            worker.join();
++        }
++        for (const auto& j:ready) if (j.program) glDeleteProgram(j.program);
++        if (generic) glDeleteProgram(generic);
++        LOG_INFO(Render_OpenGL,"RED44 hybrid draws={} queued={} adopted={} failures={} disabled={} worker_ms={}",
++                 draws,queued,adopted,failures,disabled.load(),worker_ms.load());
++    }
++    void Collect(FragmentShaders& cache) {
++        if (!completed.load()) return;
++        std::unique_lock lock(mutex,std::try_to_lock);
++        if (!lock || ready.empty()) return;
++        auto j=std::move(ready.front());
++        ready.pop_front();
++        --completed;
++        lock.unlock();
++        const auto list=aliases.extract(j.source);
++        for (const auto id : list.mapped()) pending.erase(id);
++        if (!j.program) {
++            ++failures;
++            for (const auto id : list.mapped()) failed.insert(id);
++            return;
++        }
++        OGLProgram program;
++        program.handle=j.program;
++        cache.Inject(j.config,j.source,std::move(program));
++        for (const auto id : list.mapped())
++            if (id!=j.key) cache.Reuse(id,j.source);
++        ++adopted;
++    }
++    bool CanRun(FSConfig c) const {
++        if (!worker.joinable() || disabled || c.lighting.enable || c.proctex.enable ||
++            c.framebuffer.shadow_rendering || c.texture.fog_mode==Pica::TexturingRegs::FogMode::Gas)
++            return false;
++        const auto type=c.texture.texture0_type.Value();
++        if (type!=Pica::TexturingRegs::TextureConfig::Texture2D &&
++            type!=Pica::TexturingRegs::TextureConfig::Disabled) return false;
++        c.ApplyProfile(profile);
++        return !c.framebuffer.requested_rgb_blend.RequiresMinMaxEmulation() &&
++               !c.framebuffer.requested_alpha_blend.RequiresMinMaxEmulation();
++    }
++    bool Select(FragmentShaders& cache,const FSConfig& c,u64 key,bool& fresh) {
++        if (!CanRun(c) || failed.contains(key)) return false;
++        if (!pending.contains(key)) {
++            if (pending.size()>=128) return false;
++            auto source=GLSL::GenerateFragmentShader(c,{},profile);
++            source.shrink_to_fit(); // Drop the generator reserve before queuing.
++            if (cache.Reuse(key,source)) return false;
++            pending.insert(key);
++            auto& keys=aliases[source];
++            keys.push_back(key);
++            if (keys.size()==1) {
++                {
++                    std::lock_guard lock(mutex);
++                    queue.push_back(Job{c,key,std::move(source),0});
++                }
++                ++queued;
++                fresh=true;
++                signal.notify_one();
++            }
++        }
++        ++draws;
++        if (last==key) return true;
++        last=key;
++        std::array<GLuint,28> data{};
++        for (unsigned i=0;i<6;++i) {
++            const auto& raw=c.texture.tev_stages[i];
++            const Pica::TexturingRegs::TevStageConfig stage=raw;
++            data[i*4]=raw.sources_raw;
++            data[i*4+1]=raw.modifiers_raw;
++            data[i*4+2]=raw.ops_raw;
++            data[i*4+3]=stage.GetColorMultiplier() | (stage.GetAlphaMultiplier()<<8);
++            if ((raw.ops_raw&0xf000f)==0 && (raw.sources_raw&0xf000f)==0xf000f &&
++                (raw.modifiers_raw&0x700f)==0 && data[i*4+3]==257) {
++                data[27]|=1u<<i;
++            } else {
++                for (unsigned shift : {0u,4u,8u,16u,20u,24u})
++                    data[26]|=1u<<((raw.sources_raw>>shift)&15u);
++            }
++        }
++        data[24]=c.framebuffer.raw;
++        data[25]=c.texture.raw;
++        glProgramUniform4uiv(generic,location,7,data.data());
++        return true;
++    }
++};
++
 +// Keep only previously observed stage keys. No executable data or GL handles on disk.
 +using RedKey = std::array<u64, 3>;
 +struct RedHistory {
@@ -7942,11 +8255,12 @@ index 411b762..7e9a4df 100644
          if (separable) {
              pipeline.Create();
          }
-@@ -318,6 +502,37 @@ public:
+@@ -318,6 +815,38 @@ public:
      bool separable;
      Pica::Shader::Profile profile{};
      ShaderTuple current;
 +    RedHistory history;
++    RedHybrid hybrid;
 +    bool regular_fs{};
 +    void Warm(const std::atomic_bool& stop) {
 +        if (history.known.empty() || stop) return;
@@ -7980,7 +8294,7 @@ index 411b762..7e9a4df 100644
  
      ProgrammableVertexShaders programmable_vertex_shaders;
      TrivialVertexShader trivial_vertex_shader;
-@@ -325,6 +540,10 @@ public:
+@@ -325,6 +854,10 @@ public:
      FixedGeometryShaders fixed_geometry_shaders;
  
      FragmentShaders fragment_shaders;
@@ -7991,7 +8305,7 @@ index 411b762..7e9a4df 100644
      std::unordered_map<u64, OGLProgram> program_cache;
      OGLPipeline pipeline;
      ShaderDiskCache disk_cache;
-@@ -353,7 +572,13 @@ ShaderProgramManager::ShaderProgramManager(Frontend::EmuWindow& emu_window_, con
+@@ -353,7 +886,13 @@ ShaderProgramManager::ShaderProgramManager(Frontend::EmuWindow& emu_window_, con
        strict_context_required{emu_window.StrictContextRequired()},
        impl{std::make_unique<Impl>(driver_, title_id, separable)} {}
  
@@ -8006,7 +8320,7 @@ index 411b762..7e9a4df 100644
  
  bool ShaderProgramManager::UseProgrammableVertexShader(const Pica::RegsInternal& regs,
                                                         Pica::ShaderSetup& setup,
-@@ -373,13 +598,17 @@ bool ShaderProgramManager::UseProgrammableVertexShader(const Pica::RegsInternal&
+@@ -373,13 +912,17 @@ bool ShaderProgramManager::UseProgrammableVertexShader(const Pica::RegsInternal&
          auto& disk_cache = impl->disk_cache;
          const auto& program_code = setup.GetProgramCode();
          const auto& swizzle_data = setup.GetSwizzleData();
@@ -8026,13 +8340,26 @@ index 411b762..7e9a4df 100644
      }
      return true;
  }
-@@ -409,22 +638,35 @@ void ShaderProgramManager::UseTrivialGeometryShader() {
+@@ -409,22 +952,48 @@ void ShaderProgramManager::UseTrivialGeometryShader() {
  void ShaderProgramManager::UseFragmentShader(const Pica::RegsInternal& regs,
                                               const Pica::Shader::UserConfig& user) {
      const FSConfig fs_config{regs};
 -    auto [hash, handle, result] = impl->fragment_shaders.Get(fs_config, user, impl->profile);
 +    impl->regular_fs = user.IsCacheable();
 +    auto& cache = user.IsCacheable() ? impl->fragment_shaders : impl->normal_map_shaders;
++    impl->hybrid.Collect(impl->fragment_shaders);
++    const auto key=fs_config.Hash();
++    bool fresh=false;
++    if (impl->regular_fs && !cache.Contains(key) && impl->hybrid.Select(cache,fs_config,key,fresh)) {
++        impl->current.fs=impl->hybrid.generic;
++        impl->current.fs_hash=key;
++        impl->regular_fs=false; // Never serialize the temporary program as a specialized stage.
++        if (fresh) {
++            impl->disk_cache.SaveRaw(ShaderDiskCacheRaw{GetUniqueIdentifier(regs,{}),
++                                                       ProgramType::FS,regs,{}});
++        }
++        return;
++    }
 +    auto [hash, handle, result] = cache.Get(fs_config, user, impl->profile);
      impl->current.fs = handle;
 -    impl->current.fs_hash = hash;
@@ -8068,11 +8395,22 @@ index 411b762..7e9a4df 100644
              glUseProgramStages(
                  impl->pipeline.handle,
                  GL_VERTEX_SHADER_BIT | GL_GEOMETRY_SHADER_BIT | GL_FRAGMENT_SHADER_BIT, 0);
-@@ -456,15 +698,29 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+@@ -456,15 +1025,40 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
                                           const VideoCore::DiskResourceLoadCallback& callback,
                                           bool accurate_mul) {
      auto& disk_cache = impl->disk_cache;
 +    const auto start = WarmClock::now();
++    if (!strict_context_required && impl->separable && !driver.IsOpenGLES() && GetProgramID()) {
++        impl->hybrid.Start(emu_window, impl->profile);
++        if (impl->hybrid.generic) {
++            RedTarget target;
++            if (target.ready) {
++                const bool issued=target.Draw(impl->trivial_vertex_shader.Get(),0,impl->hybrid.generic);
++                glFlush();
++                LOG_INFO(Render_OpenGL,"RED44 generic pre-draw={}",issued);
++            }
++        }
++    }
      const auto transferable = disk_cache.LoadTransferable();
      if (!transferable) {
 +        LOG_INFO(Render_OpenGL, "RED3 preload unavailable disk={} hardware={}",
@@ -8098,7 +8436,7 @@ index 411b762..7e9a4df 100644
  
      if (stop_loading) {
          return;
-@@ -482,18 +738,15 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+@@ -482,18 +1076,15 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
          callback(VideoCore::LoadCallbackStage::Decompile, 0, raws.size(), "");
      }
      std::vector<std::size_t> load_raws_index;
@@ -8124,7 +8462,7 @@ index 411b762..7e9a4df 100644
              const u64 calculated_hash =
                  GetUniqueIdentifier(raw.GetRawShaderConfig(), raw.GetProgramCode());
              if (unique_identifier != calculated_hash) {
-@@ -504,6 +757,19 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+@@ -504,6 +1095,19 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
                  disk_cache.InvalidateAll();
                  return;
              }
@@ -8144,7 +8482,7 @@ index 411b762..7e9a4df 100644
  
              const auto dump{dump_map.find(unique_identifier)};
              const auto decomp{decompiled_map.find(unique_identifier)};
-@@ -514,7 +780,9 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+@@ -514,7 +1118,9 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
                  // Only load the vertex shader if its sanitize_mul setting matches
                  if (raw.GetProgramType() == ProgramType::VS &&
                      decomp->second.sanitize_mul != accurate_mul) {
@@ -8155,7 +8493,7 @@ index 411b762..7e9a4df 100644
                  }
  
                  // If the shader is dumped, attempt to load it
-@@ -537,7 +805,7 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+@@ -537,7 +1143,7 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
                      // TODO: Support UserConfig in disk shader cache
                      const FSConfig conf(raw.GetRawShaderConfig());
                      std::scoped_lock lock(mutex);
@@ -8164,7 +8502,7 @@ index 411b762..7e9a4df 100644
                  } else {
                      // Unsupported shader type got stored somehow so nuke the cache
  
-@@ -551,8 +819,8 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+@@ -551,8 +1157,8 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
                  std::scoped_lock lock(mutex);
                  load_raws_index.push_back(i);
              }
@@ -8175,7 +8513,7 @@ index 411b762..7e9a4df 100644
              }
          }
      };
-@@ -568,7 +836,7 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+@@ -568,7 +1174,7 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
              const auto decomp{decompiled_map.find(unique_identifier)};
  
              // Only load the program if its sanitize_mul setting matches
@@ -8184,7 +8522,7 @@ index 411b762..7e9a4df 100644
                  continue;
              }
  
-@@ -594,10 +862,17 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+@@ -594,10 +1200,17 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
          LoadPrecompiledProgram(decompiled, dumps);
      }
  
@@ -8202,7 +8540,7 @@ index 411b762..7e9a4df 100644
          disk_cache.InvalidatePrecompiled();
          dumps.clear();
          precompiled_cache_altered = true;
-@@ -609,6 +884,27 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+@@ -609,6 +1222,27 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
          return;
      }
  
@@ -8230,7 +8568,7 @@ index 411b762..7e9a4df 100644
      const std::size_t load_raws_size = load_all_raws ? raws.size() : load_raws_index.size();
  
      if (callback) {
-@@ -618,10 +914,14 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+@@ -618,10 +1252,14 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
      compilation_failed = false;
  
      std::size_t built_shaders = 0; // It doesn't have be atomic since it's used behind a mutex
@@ -8248,7 +8586,7 @@ index 411b762..7e9a4df 100644
              if (stop_loading || compilation_failed) {
                  return;
              }
-@@ -631,8 +931,20 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+@@ -631,8 +1269,20 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
              const u64 unique_identifier{raw.GetUniqueIdentifier()};
  
              bool sanitize_mul = false;
@@ -8270,7 +8608,7 @@ index 411b762..7e9a4df 100644
              // Otherwise decompile and build the shader at boot and save the result to the
              // precompiled file
              if (raw.GetProgramType() == ProgramType::VS) {
-@@ -641,9 +953,11 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+@@ -641,9 +1291,11 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
                  code = GLSL::GenerateVertexShader(setup, conf, extra);
                  OGLShaderStage stage{impl->separable};
                  stage.Create(code.c_str(), GL_VERTEX_SHADER);
@@ -8283,7 +8621,7 @@ index 411b762..7e9a4df 100644
                  impl->programmable_vertex_shaders.Inject(conf, code, std::move(stage));
              } else if (raw.GetProgramType() == ProgramType::FS) {
                  // TODO: Support UserConfig in disk shader cache
-@@ -651,71 +965,65 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
+@@ -651,71 +1303,65 @@ void ShaderProgramManager::LoadDiskCache(const std::atomic_bool& stop_loading,
                  code = GLSL::GenerateFragmentShader(fs_config, {}, impl->profile);
                  OGLShaderStage stage{impl->separable};
                  stage.Create(code.c_str(), GL_FRAGMENT_SHADER);
@@ -8424,7 +8762,7 @@ index 4f41499..3cb61f9 100644
  
      // Shader program
 diff --git a/src/video_core/renderer_opengl/gl_stream_buffer.cpp b/src/video_core/renderer_opengl/gl_stream_buffer.cpp
-index aac24a4..44c4025 100644
+index aac24a4..447bdfe 100644
 --- a/src/video_core/renderer_opengl/gl_stream_buffer.cpp
 +++ b/src/video_core/renderer_opengl/gl_stream_buffer.cpp
 @@ -2,6 +2,8 @@
@@ -8511,7 +8849,7 @@ index aac24a4..44c4025 100644
 +        factor = 1;
 +    }
 +    if (vertex) {
-+        LOG_INFO(Render_OpenGL, "RED4 build=4.3 base=2127.1.1 tid={} version={} vendor={} gpu={}",
++        LOG_INFO(Render_OpenGL, "RED4 build=4.4 base=2127.1.1 tid={} version={} vendor={} gpu={}",
 +                 RedLoad::ThreadID(), reinterpret_cast<const char*>(glGetString(GL_VERSION)),
 +                 reinterpret_cast<const char*>(glGetString(GL_VENDOR)),
 +                 reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
