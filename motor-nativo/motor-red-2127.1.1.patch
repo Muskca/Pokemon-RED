@@ -904,10 +904,10 @@ index f60a108..7fcb77d 100644
      UISettings::values.show_filter_bar = ui->action_Show_Filter_Bar->isChecked();
 diff --git a/src/citra_qt/red_start.h b/src/citra_qt/red_start.h
 new file mode 100644
-index 0000000..d54b23a
+index 0000000..46384ea
 --- /dev/null
 +++ b/src/citra_qt/red_start.h
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,112 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include <QWebEngineView>
@@ -940,6 +940,30 @@ index 0000000..d54b23a
 +        const auto op=request.value(QStringLiteral("action")).toString();
 +        const auto id=request.value(QStringLiteral("id")).toString();
 +        QSettings cfg(QStringLiteral("PokemonRED"),QStringLiteral("Inicio06"));
++        // The default Qt WebEngine profile is off the record. Commit only
++        // trainer preferences, independently from game paths and saves.
++        if(op==QStringLiteral("readTrainer") || op==QStringLiteral("writeTrainer")){
++            const auto key=QStringLiteral("trainer451");
++            if(op==QStringLiteral("writeTrainer")){
++                const auto trainer=request.value(QStringLiteral("trainer")).toObject();
++                const auto avatar=trainer.value(QStringLiteral("avatar")).toInt(-1);
++                const auto name=trainer.value(QStringLiteral("name"));
++                const auto prefs=trainer.value(QStringLiteral("prefs"));
++                if(!name.isString() || name.toString().size()>128 || avatar<0 ||
++                   avatar>=12 || !prefs.isObject())return false;
++                QJsonObject clean{{QStringLiteral("name"),name},
++                                  {QStringLiteral("avatar"),avatar},
++                                  {QStringLiteral("prefs"),prefs}};
++                const auto bytes=QJsonDocument(clean).toJson(QJsonDocument::Compact);
++                if(bytes.size()>16384)return false;
++                cfg.setValue(key,bytes);
++                cfg.sync();
++                if(cfg.status()!=QSettings::NoError)return false;
++            }
++            const auto stored=QJsonDocument::fromJson(cfg.value(key).toByteArray()).object();
++            *result=QString::fromUtf8(QJsonDocument(stored).toJson(QJsonDocument::Compact));
++            return true;
++        }
 +        auto paths=cfg.value(QStringLiteral("roms")).toStringList();
 +        if(op==QStringLiteral("add")){
 +            auto file=QFileDialog::getOpenFileName(window,tr("Agregar ROM"),{},QStringLiteral("Nintendo 3DS (*.cci *.3ds *.cxi *.3dsx)"));
@@ -6184,10 +6208,10 @@ index 0000000..608eb0c
 +}
 diff --git a/src/citra_qt/red_web.h b/src/citra_qt/red_web.h
 new file mode 100644
-index 0000000..23850df
+index 0000000..3a0287f
 --- /dev/null
 +++ b/src/citra_qt/red_web.h
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,182 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include "citra_qt/red_game_panel.h"
@@ -6198,8 +6222,28 @@ index 0000000..23850df
 +#include <QJsonArray>
 +#include <QPointer>
 +#include <QRegion>
++#include <QSettings>
++#include <QWebEnginePage>
 +
 +namespace RedNative {
++class RegionPage final : public QWebEnginePage {
++public:
++    explicit RegionPage(QObject* parent):QWebEnginePage(parent){}
++    bool javaScriptPrompt(const QUrl&,const QString& msg,const QString& arg,QString* result) override{
++        const auto file=QCoreApplication::applicationDirPath()+Txt("/RED_InGame_Temas.html");
++        if(msg!=Txt("RED_THEME") || url().adjusted(QUrl::RemoveFragment)!=QUrl::fromLocalFile(file))
++            return false;
++        bool ok=false;
++        int index=arg.toInt(&ok);
++        if(!ok||index<0||index>5)return false;
++        QSettings cfg(Txt("PokemonRED"),Txt("Inicio06"));
++        cfg.setValue(Txt("region451"),index);
++        cfg.sync();
++        if(cfg.status()!=QSettings::NoError)return false;
++        *result=QString::number(index);
++        return true;
++    }
++};
 +inline QJsonObject SerializeFrame(const LinkedFrame& frame, int gen) {
 +    QJsonArray party, wild;
 +    for (const auto& m : frame.party) {
@@ -6318,6 +6362,7 @@ index 0000000..23850df
 +        bar=new Toolbar(this,session->game.family==Family::ORAS?Txt("Hoenn"):Txt("Kalos"));
 +        layout->addWidget(bar);
 +        view=new QWebEngineView(this);
++        view->setPage(new RegionPage(view));
 +        layout->addWidget(view,1);
 +        view->setContextMenuPolicy(Qt::NoContextMenu);
 +        view->settings()->setAttribute(QWebEngineSettings::LocalContentCanAccessRemoteUrls,false);
@@ -6329,7 +6374,11 @@ index 0000000..23850df
 +        connect(bar->swap,&QPushButton::clicked,this,[this]{swapped=!swapped;poll();});
 +        connect(&timer,&QTimer::timeout,this,[this]{poll();});
 +        QUrl url=QUrl::fromLocalFile(QCoreApplication::applicationDirPath()+Txt("/RED_InGame_Temas.html"));
-+        url.setFragment(session->game.family==Family::ORAS?Txt("2"):Txt("5"));
++        const int fallback=session->game.family==Family::ORAS?2:5;
++        QSettings cfg(Txt("PokemonRED"),Txt("Inicio06"));
++        bool valid=false;
++        const int selected=cfg.value(Txt("region451"),fallback).toInt(&valid);
++        url.setFragment(QString::number(valid && selected>=0 && selected<6 ? selected : fallback));
 +        if(QFileInfo::exists(url.toLocalFile()))view->load(url);
 +        else view->setHtml(Txt("<body style='background:#101520;color:white'>Falta RED_InGame_Temas.html junto a PokeLink.exe. Extraé el paquete completo y reiniciá.</body>"));
 +    }
