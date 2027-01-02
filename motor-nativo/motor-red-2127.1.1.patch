@@ -9425,7 +9425,7 @@ index 8244a83..8956137 100644
      state.texture_units[0].texture_2d = 0;
 diff --git a/src/citra_qt/red_slots.h b/src/citra_qt/red_slots.h
 new file mode 100644
-index 0000000..0b60450
+index 0000000..72c9777
 --- /dev/null
 +++ b/src/citra_qt/red_slots.h
 @@ -0,0 +1,234 @@
@@ -9512,7 +9512,7 @@ index 0000000..0b60450
 + o.insert(u"badges"_s,std::popcount(unsigned(d[0x420c])));
 + std::vector<pk::Mon> team;QJsonArray names;
 + if(pk::party(d+0x14200,pk::TEAM,team))for(const auto& m:team)
-+  names.append((m.nickname.empty()?u"#"_s+QString::number(m.species):QString::fromStdU16String(m.nickname))+u" · Nv. "_s+QString::number(m.level));
++  names.append(QString((m.nickname.empty()?u"#"_s+QString::number(m.species):QString::fromStdU16String(m.nickname))+u" · Nv. "_s+QString::number(m.level)));
 + o.insert(u"team"_s,names);return o;
 +}
 +inline Obj details(Obj o){
