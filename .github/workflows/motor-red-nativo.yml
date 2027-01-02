@@ -1,7 +1,7 @@
 name: Motor RED nativo - Windows x64
 on:
   push:
-    branches: [pokelink-lector-html-06, red45-perfiles-equipo]
+    branches: [pokelink-lector-html-06, red45-perfiles-equipo, red46-partidas]
     paths: ['motor-nativo/**', '.github/workflows/motor-red-nativo.yml']
   workflow_dispatch:
 permissions:

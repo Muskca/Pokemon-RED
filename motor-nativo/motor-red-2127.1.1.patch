@@ -684,12 +684,18 @@ index f60a108..7fcb77d 100644
      const auto connect_menu = [&](QAction* action, const auto& event_fn,
                                    QAction::MenuRole role = QAction::NoRole) {
          action->setMenuRole(role);
-@@ -1652,11 +1851,70 @@ void GMainWindow::BootGame(const QString& filename) {
+@@ -1652,11 +1851,78 @@ void GMainWindow::BootGame(const QString& filename) {
      game_list->SaveInterfaceLayout();
      config->Save();
  
 +    if (emu_thread || PokeLink::active) return;
-+    if (!is_artic && PokeLink::cartridge(filename) && !RedNative::Identify(title_id).gen) {
++    if (!is_artic && (RedNative::Identify(title_id).gen || !PokeLink::Adventures::chosen.isEmpty())) {
++        try { PokeLink::Adventures::openGame(filename); }
++        catch(const std::exception& e) {
++            QMessageBox::warning(this,tr("Partidas"),QString::fromUtf8(e.what()));
++            return;
++        }
++    } else if (!is_artic && PokeLink::cartridge(filename)) {
 +        try {
 +            QApplication::setOverrideCursor(Qt::WaitCursor);
 +            PokeLink::active = std::make_unique<PokeLink::Profile>(
@@ -751,6 +757,8 @@ index f60a108..7fcb77d 100644
 +        }
          return;
      }
++    try { PokeLink::Adventures::started(filename); }
++    catch(const std::exception& e){QMessageBox::warning(this,tr("Ultima partida"),QString::fromUtf8(e.what()));}
 +    if(auto native_session=RedNative::live_session.load())native_session->ReadCatalog(system);
  
      // Set everything up
@@ -939,10 +947,10 @@ index f60a108..7fcb77d 100644
      UISettings::values.show_filter_bar = ui->action_Show_Filter_Bar->isChecked();
 diff --git a/src/citra_qt/red_start.h b/src/citra_qt/red_start.h
 new file mode 100644
-index 0000000..46384ea
+index 0000000..8d5bb92
 --- /dev/null
 +++ b/src/citra_qt/red_start.h
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,124 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include <QWebEngineView>
@@ -956,6 +964,7 @@ index 0000000..46384ea
 +#include <QTimer>
 +#include <QCoreApplication>
 +#include <functional>
++#include "citra_qt/red_slots.h"
 +namespace PokeLink {
 +class StartPage final : public QWebEnginePage {
 +public:
@@ -1001,7 +1010,7 @@ index 0000000..46384ea
 +        }
 +        auto paths=cfg.value(QStringLiteral("roms")).toStringList();
 +        if(op==QStringLiteral("add")){
-+            auto file=QFileDialog::getOpenFileName(window,tr("Agregar ROM"),{},QStringLiteral("Nintendo 3DS (*.cci *.3ds *.cxi *.3dsx)"));
++            auto file=QFileDialog::getOpenFileName(window,tr("Agregar ROM"),{},QStringLiteral("Nintendo 3DS (*.cci *.3ds *.cxi *.3dsx *.bcci *.zcci)"));
 +            if(!file.isEmpty()&&!paths.contains(file)){
 +                paths.prepend(file);
 +                cfg.setValue(QStringLiteral("roms"),paths);
@@ -1017,6 +1026,17 @@ index 0000000..46384ea
 +            const auto key=info.absoluteFilePath();
 +            list.append(QJsonObject{{QStringLiteral("id"),key},{QStringLiteral("name"),info.completeBaseName()},{QStringLiteral("file"),info.fileName()}});
 +            if(key==id)found=true;
++        }
++        if(op==QStringLiteral("slots46")){
++            QJsonObject reply;
++            try{
++                require(found||request.value(QStringLiteral("op")).toString()==QStringLiteral("last"),"ROM fuera de la biblioteca");
++                reply=Adventures::handle(window,id,request);
++            }catch(const std::exception& e){
++                reply.insert(QStringLiteral("error"),QString::fromUtf8(e.what()));
++            }
++            *result=QString::fromUtf8(QJsonDocument(reply).toJson(QJsonDocument::Compact));
++            return true;
 +        }
 +        if(op==QStringLiteral("play")){
 +            if(!found||!launch)return false;
@@ -6435,10 +6455,10 @@ index 0000000..e21160a
 +}
 diff --git a/src/common/pokelink.h b/src/common/pokelink.h
 new file mode 100644
-index 0000000..cb4ac4f
+index 0000000..c240ae1
 --- /dev/null
 +++ b/src/common/pokelink.h
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,121 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +#pragma once
 +#include <filesystem>
@@ -6487,12 +6507,20 @@ index 0000000..cb4ac4f
 +            require(!fs::exists(root/"restore.pending"),"Restauracion interrumpida. Revisar restore.pending");
 +        } catch (...) { release(); throw; }
 +    }
++    std::shared_ptr<void> external_lock;
++    Profile(fs::path dir,Digest hash,std::shared_ptr<void> guard)
++      :root(dir),digest(hash),external_lock(std::move(guard)){
++        require(bool(external_lock),"Falta el bloqueo de partida");
++        for(auto name: {"live","states","backups"}) {
++            plain(root/name);fs::create_directories(root/name);
++        }
++    }
 +    Profile(const Profile&) = delete;
 +    void release() noexcept {
 +        std::error_code ec;
 +        fs::remove(root/"active.lock",ec);
 +    }
-+    ~Profile(){release();}
++    ~Profile(){if(!external_lock)release();}
 +    std::string manifest(const fs::path& tree) const {
 +        plain(tree);
 +        std::vector<std::string> lines;
@@ -9395,3 +9423,243 @@ index 8244a83..8956137 100644
      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
  
      state.texture_units[0].texture_2d = 0;
+diff --git a/src/citra_qt/red_slots.h b/src/citra_qt/red_slots.h
+new file mode 100644
+index 0000000..0b60450
+--- /dev/null
++++ b/src/citra_qt/red_slots.h
+@@ -0,0 +1,234 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include "citra_qt/pokelink_qt.h"
++#include "common/red_pk67.h"
++#include <QCoreApplication>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QSaveFile>
++#include <QLockFile>
++#include <QFileDialog>
++#include <QDateTime>
++#include <QUuid>
++#include <QDir>
++#include <QRegularExpression>
++#include <future>
++#include <bit>
++#include <QTemporaryDir>
++#include <utility>
++namespace PokeLink::Adventures {
++using namespace Qt::StringLiterals;
++using Obj=QJsonObject;
++inline QString str(const fs::path& p){return QString::fromStdString(utf8(p));}
++inline fs::path base(){
++ auto p=QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
++ require(!p.isEmpty(),"No se encontro la carpeta de datos");
++ auto result=QFile(p).filesystemFileName()/"PokeLink"/"RED46";
++ fs::create_directories(result); plain(result);return result;
++}
++inline Obj read(const fs::path& file){
++ plain(file);QFile f(file);
++ require(f.open(QIODevice::ReadOnly)&&f.size()<32768,"No se pudo leer la ficha de partida");
++ auto o=QJsonDocument::fromJson(f.readAll()).object();
++ require(!o.isEmpty(),"Ficha de partida danada"); return o;
++}
++inline void write(const fs::path& file,Obj o){
++ plain(file);QSaveFile f(str(file));auto b=QJsonDocument(o).toJson(QJsonDocument::Compact);
++ require(f.open(QIODevice::WriteOnly)&&f.write(b)==b.size()&&f.commit(),"No se pudo guardar la ficha");
++}
++inline bool valid(QString id){return QRegularExpression(u"^[0-9a-f]{16}$"_s).match(id).hasMatch();}
++inline fs::path folder(QString id){
++ require(valid(id),"Partida invalida");
++ auto p=base()/id.toStdString();plain(p);return p;
++}
++inline auto lock(const fs::path& dir){
++ auto guard=std::make_shared<QLockFile>(str(dir/"uso.lock"));
++ guard->setStaleLockTime(0);
++ require(guard->tryLock(),"Partida en uso o sin permiso de escritura");
++ return guard;
++}
++inline std::unique_ptr<Profile> acquire(const fs::path& dir){
++ return std::make_unique<Profile>(dir,qtHash,lock(dir));
++}
++struct Identity {
++ QString path,hash; qint64 length=0,mtime=0;
++ bool matches(QString file) const{
++  QFileInfo f(file);
++  return path==file&&f.isFile()&&length==f.size()&&mtime==f.lastModified().toMSecsSinceEpoch();
++ }
++};
++inline Identity identify(QString path){
++ QFileInfo file(path);Identity i{path,{},file.size(),file.lastModified().toMSecsSinceEpoch()};
++ require(file.isFile()&&i.length>0,"ROM vacia o inaccesible");
++ i.hash=QString::fromStdString(qtHash(QFile(path).filesystemFileName()));
++ require(i.matches(path),"La ROM cambio mientras se leia");return i;
++}
++inline Obj checked(QString id,QString hash){
++ auto o=read(folder(id)/"partida.json");
++ require(o.value(u"rom"_s).toString()==hash && o.value(u"id"_s).toString()==id,"La partida corresponde a otra ROM");return o;
++}
++inline Obj summary(const fs::path& main){
++ QFile f(main);Obj o;
++ if(!f.open(QIODevice::ReadOnly))return o;
++ o.insert(u"bytes"_s,f.size());o.insert(u"saved"_s,QFileInfo(f).lastModified().toMSecsSinceEpoch());
++ // Native XY save block offsets (PKHeX SaveBlockAccessor6XY, Misc6XY).
++ if(f.size()!=0x65600)return o;
++ auto b=f.readAll(); if(b.size()!=0x65600)return o;
++ auto* d=reinterpret_cast<const uint8_t*>(b.constData());
++ if(d[0x1802]>=60||d[0x1803]>=60)return o;
++ o.insert(u"seconds"_s,int(pk::u16(d+0x1800))*3600+int(d[0x1802])*60+d[0x1803]);
++ o.insert(u"badges"_s,std::popcount(unsigned(d[0x420c])));
++ std::vector<pk::Mon> team;QJsonArray names;
++ if(pk::party(d+0x14200,pk::TEAM,team))for(const auto& m:team)
++  names.append((m.nickname.empty()?u"#"_s+QString::number(m.species):QString::fromStdU16String(m.nickname))+u" · Nv. "_s+QString::number(m.level));
++ o.insert(u"team"_s,names);return o;
++}
++inline Obj details(Obj o){
++ auto dir=folder(o.value(u"id"_s).toString());
++ plain(dir/"live");
++ for(const auto& f:fs::recursive_directory_iterator(dir/"live")){
++  plain(f.path());if(f.is_regular_file()&&f.path().filename()=="main"&&f.path().parent_path().parent_path().filename()=="data"){
++   auto extra=summary(f.path());for(auto it=extra.begin();it!=extra.end();++it)o.insert(it.key(),it.value());break;
++  }
++ }
++ return o;
++}
++inline QJsonArray list(QString hash){
++ QJsonArray a;
++ for(auto& f:fs::directory_iterator(base())){
++  auto key=str(f.path().filename());if(!valid(key)||!fs::exists(f.path()/"partida.json"))continue;
++  plain(f.path());auto o=read(f.path()/"partida.json");
++  if(o.value(u"rom"_s).toString()==hash){
++   require(o.value(u"id"_s).toString()==key,"Carpeta de partida renombrada");
++   a.append(details(o));
++  }
++ }
++ return a;
++}
++inline QString titleOf(QString path){
++ QFile f(path);if(!f.open(QIODevice::ReadOnly))return {};
++ const auto b=f.read(0x1200);
++ int start=b.mid(0x100,4)=="NCSD"?0x1100:0x100;
++ if(b.size()<start+0x90||b.mid(start,4)!="NCCH")return {};
++ auto t=b.mid(start+0x88,8);std::reverse(t.begin(),t.end());return QString::fromLatin1(t.toHex());
++}
++inline auto legacy(QString rom){
++ std::vector<fs::path> out;auto title=titleOf(rom);if(title.size()!=16)return out;
++ auto path=QFile(QCoreApplication::applicationDirPath()).filesystemFileName()/"user"/"sdmc"/"Nintendo 3DS";
++ if(!fs::is_directory(path))return out;
++ plain(path);
++ for(auto& a:fs::directory_iterator(path))if(a.is_directory()&&!a.is_symlink())
++ for(auto& b:fs::directory_iterator(a.path()))if(b.is_directory()&&!b.is_symlink()){
++  auto data=b.path()/"title"/title.left(8).toStdString()/title.mid(8).toStdString()/"data";
++  if(fs::is_regular_file(data/"00000001"/"main"))out.push_back(data);
++ }
++ return out;
++}
++inline QString clean(QString s){s=s.simplified();require(!s.isEmpty()&&s.size()<=40,"Usa un nombre de 1 a 40 caracteres");return s;}
++inline void copyTree(const fs::path& from,const fs::path& to,Profile& verifier){
++ auto m=verifier.manifest(from);fs::create_directories(to.parent_path());
++ fs::copy(from,to,fs::copy_options::recursive);
++ require(m==verifier.manifest(to)&&m==verifier.manifest(from),"Copia inconsistente");
++}
++inline QString create(Identity rom,QString name,fs::path src={},fs::path relative={}){
++ name=clean(name);auto key=QUuid::createUuid().toString(QUuid::Id128).left(16);
++ auto dest=folder(key);require(fs::create_directory(dest),"No se pudo reservar la partida");
++ auto p=acquire(dest);
++ if(!src.empty()){
++  require(!relative.is_absolute(),"Ruta de origen no valida");
++  for(auto& part:relative)require(part!="..","Ruta no valida");
++  copyTree(src,relative.empty()?dest/"live":dest/"live"/relative,*p);
++  p->backup();
++ }
++ write(dest/"partida.json",{{u"id"_s,key},{u"rom"_s,rom.hash},{u"name"_s,name},{u"path"_s,rom.path},{u"last"_s,0}});
++ return key;
++}
++inline void verifyBackup(Profile& p,const fs::path& src){
++ plain(src);plain(src/"manifest.txt");QFile f(src/"manifest.txt");
++ require(f.open(QIODevice::ReadOnly)&&f.size()<16777216&&f.readAll().toStdString()==p.manifest(src/"data"),"Respaldo de otra partida o alterado");
++}
++inline Identity ready,ticket;
++inline QString chosen;
++inline std::future<Identity> job;
++inline Obj handle(QWidget* owner,QString path,Obj req){
++ require(!active,"Cerra el juego antes de gestionar partidas");
++ auto op=req.value(u"op"_s).toString(),key=req.value(u"key"_s).toString(),name=req.value(u"name"_s).toString();
++ if(op==u"last"_s){
++  if(!fs::exists(base()/"ultima.json"))return {};
++  auto o=read(base()/"ultima.json");auto k=o.value(u"id"_s).toString();
++  if(!valid(k)||!fs::exists(folder(k)/"partida.json"))return {};
++  return details(read(folder(k)/"partida.json"));
++ }
++ if(job.valid()){
++  if(job.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return {{u"busy"_s,true}};
++  ready=job.get();
++ }
++ if(!ready.matches(path)){
++  require(op==u"list"_s,"Volve a seleccionar el juego");
++  job=std::async(std::launch::async,identify,path);return {{u"busy"_s,true}};
++ }
++ auto rom=ready;auto hash=rom.hash;Obj result;
++ if(op==u"new"_s)key=create(rom,name);
++ else if(op==u"legacy"_s){
++  auto inputs=legacy(path);require(inputs.size()==1,"No se identifico un unico guardado anterior");
++  auto src=inputs.front();auto root=QFile(QCoreApplication::applicationDirPath()).filesystemFileName()/"user"/"sdmc";
++  key=create(rom,name,src,src.lexically_relative(root));
++ }else if(op==u"import"_s){
++  auto src=QFileDialog::getExistingDirectory(owner,u"Seleccioná una carpeta exportada por RED 4.6"_s);
++  if(src.isEmpty())return {{u"cancel"_s,true}};
++  auto dir=QFile(src).filesystemFileName();plain(dir);
++  auto record=read(dir/"partida.json");
++  require(record.value(u"rom"_s).toString()==hash&&valid(record.value(u"id"_s).toString()),"Exportacion de otra ROM");
++  QTemporaryDir work(str(base()/"check-XXXXXX"));require(work.isValid(),"Fallo al verificar la copia");auto temp=QFile(work.path()).filesystemFileName();
++  auto verify=temp/record.value(u"id"_s).toString().toStdString();fs::create_directory(verify);
++  {auto p=acquire(verify);verifyBackup(*p,dir);key=create(rom,name,dir/"data");}
++
++ }else if(op!=u"list"_s){
++  auto record=checked(key,hash);auto dir=folder(key);auto p=acquire(dir);
++  if(op==u"rename"_s){record.insert(u"name"_s,clean(name));write(dir/"partida.json",record);}
++  else if(op==u"duplicate"_s)key=create(rom,name,dir/"live");
++  else if(op==u"remove"_s){
++   require(req.value(u"confirm"_s).toString()==record.value(u"name"_s).toString(),"Confirma el nombre de la partida");
++   fs::rename(dir/"partida.json",dir/"papelera.json");key.clear();
++  }else if(op==u"export"_s){
++   auto target=QFileDialog::getExistingDirectory(owner,u"Guardar una copia en…"_s);
++   if(target.isEmpty())return {{u"cancel"_s,true}};
++   auto dest=QFile(target).filesystemFileName()/("RED-"+stamp());
++   require(!str(fs::weakly_canonical(dest)).startsWith(str(fs::canonical(base()))+u"/"_s,Qt::CaseInsensitive),"Exporta fuera de la carpeta de partidas");
++   auto saved=p->backup();require(fs::create_directory(dest),"No se pudo reservar la carpeta de destino");
++   copyTree(saved/"data",dest/"data",*p);fs::copy_file(saved/"manifest.txt",dest/"manifest.txt");
++   verifyBackup(*p,dest);record.remove(u"path"_s);write(dest/"partida.json",record);
++   result.insert(u"exported"_s,str(dest));
++  }else if(op==u"history"_s){
++   QJsonArray history;
++   for(const auto& b:fs::directory_iterator(dir/"backups"))if(b.is_directory()&&!b.is_symlink())history.append(str(b.path().filename()));
++   return {{u"history"_s,history}};
++  }else if(op==u"restore"_s){
++   auto label=req.value(u"backup"_s).toString();require(QRegularExpression(u"^[0-9]{12,20}$"_s).match(label).hasMatch(),"Copia no valida");
++   auto backup=dir/"backups"/label.toStdString();verifyBackup(*p,backup);
++   key=create(rom,name,backup/"data");
++  }else if(op==u"select"_s){
++   ticket=rom;chosen=key;return {{u"ok"_s,true}};
++  }else require(false,"Accion no valida");
++ }
++ result.insert(u"key"_s,key);result.insert(u"items"_s,list(hash));result.insert(u"hash"_s,hash);
++ auto old=legacy(path);
++ if(old.size()==1)result.insert(u"legacy"_s,summary(old.front()/"00000001"/"main"));
++ return result;
++}
++inline void openGame(QString path){
++ auto key=std::exchange(chosen,QString{});
++ require(!key.isEmpty()&&ticket.matches(path),"Elegi una partida desde la biblioteca de RED");
++ auto dir=folder(key);auto p=acquire(dir);auto o=checked(key,ticket.hash);
++ if(!fs::is_empty(dir/"live"))p->backup();
++ active=std::move(p);
++}
++inline void started(QString path){
++ if(!active)return;
++ auto dir=active->root;
++ if(dir.parent_path()!=base())return;
++ auto o=read(dir/"partida.json");o.insert(u"path"_s,path);o.insert(u"last"_s,QDateTime::currentMSecsSinceEpoch());
++ write(dir/"partida.json",o);write(base()/"ultima.json",{{u"id"_s,o.value(u"id"_s)}});
++}
++}
